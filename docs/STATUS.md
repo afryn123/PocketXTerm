@@ -21,6 +21,9 @@ Last checked: 15 December 2026.
 - Android applies status/navigation/keyboard insets to the native WebView
   container. The page cannot scroll; only terminal output and connection forms
   scroll inside their own areas. Native WebView zoom controls are disabled.
+- One-finger terminal scrolling is handled explicitly for xterm 6.0's virtual
+  viewport, with frame-batched public buffer scrolling and bounded, decaying momentum in
+  normal scrollback. Unchanged viewport dimensions no longer trigger a refit.
 
 ## Verified
 
@@ -42,17 +45,25 @@ Last checked: 15 December 2026.
   authenticate to a real SSH server.
 - Runtime directory/file permissions were `0700` / `0600`. The database folder
   contained only `connections.sqlite3`, with no persistent WAL or key file.
-- Dummy credential markers were absent from retained device logs. The temporary
-  test package was uninstalled; the updated main application remains installed.
+- Dummy credential markers were absent from retained device logs. The storage
+  test package was removed after those checks. Later layout testing reinstalled
+  it; remove `com.pocketxterm.app.test` after USB reconnects. The main app and
+  saved data must be preserved.
 - APK inspection confirmed disabled backups, the native storage plugin, and
   absence of the instrumentation-only JavaScript bridge in the main app.
 - Saved-session UI was checked at a 360-pixel viewport with a simulated backend.
-- The updated native keyboard layout and 10-pixel font built successfully, and
-  the updated main APK was installed without clearing app data. The dedicated
-  keyboard/scroll instrumentation test is pending: its first run could not
-  open the IME because the phone screen was off and the keyguard was showing.
-  Repeat with the phone unlocked using class
-  `com.pocketxterm.app.TerminalLayoutInstrumentedTest`.
+- The native keyboard layout and 10-pixel font built successfully and were
+  installed without clearing app data. A physical-device regression run opened
+  the docked IME and confirmed fixed toolbar bounds and zero page scroll. Its
+  history-movement assertion failed, exposing the touch-scroll issue.
+- The final gesture handler passed the local Chromium regression: finger down
+  moved real xterm history from row 281 to 261, and finger up returned to 281.
+  Taps did not scroll; alternate-screen swipes sent the expected Up/Down keys.
+  This test uses synthetic touches and deterministic animation-frame scheduling;
+  it does not measure physical-device scroll performance.
+- The full Android keyboard/history test has not yet passed with the final
+  gesture revision. USB disconnected during the fix; the user requested the
+  APK first. The final APK still needs installation and a physical-device retest.
 
 The debug APK is for testing. Production distribution still requires a signed
 release build; see [RELEASE.md](RELEASE.md).
@@ -72,6 +83,16 @@ adb uninstall com.pocketxterm.app.test
 The runner argument prevents AndroidX from finishing Tauri's last Activity
 before it reports the results. Tests remove their dummy saved profile and do
 not delete an existing Keystore key or real user profile.
+
+For keyboard/history regression, run class
+`com.pocketxterm.app.TerminalLayoutInstrumentedTest` with the device unlocked.
+It feeds 300 dummy lines through the actual xterm output channel, checks both
+swipe directions, keyboard bounds, font size and fixed toolbar/document bounds.
+It does not save a profile or connect to a remote SSH server.
+
+For local browser direction checks, run `npm run test:touch-scroll`. Chrome or
+Edge must be installed, or provide its executable path in `CHROME_PATH`. The
+test creates and removes an isolated temporary browser profile.
 
 ## Remaining limits
 

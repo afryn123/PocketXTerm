@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { getTerminal } from "../services/terminalRegistry";
+import { installTouchScroll } from "../services/touchScroll";
 
 /**
  * Attaches a session's xterm instance to the DOM and keeps it fitted to the
@@ -26,18 +27,25 @@ export function TerminalView({ sessionKey, active }: { sessionKey: string; activ
     } else if (entry.term.element.parentElement !== el) {
       el.appendChild(entry.term.element);
     }
-  }, [sessionKey]);
+    if (active) return installTouchScroll(entry.term);
+  }, [sessionKey, active]);
 
   useEffect(() => {
     const el = ref.current;
     const entry = getTerminal(sessionKey);
     if (!el || !entry || !active) return;
     let frame = 0;
+    let width = 0;
+    let height = 0;
     const fit = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
         // Fitting a hidden (0×0) element would shrink the remote PTY.
-        if (el.clientWidth > 0 && el.clientHeight > 0) entry.fit.fit();
+        if (el.clientWidth > 0 && el.clientHeight > 0 && (width !== el.clientWidth || height !== el.clientHeight)) {
+          width = el.clientWidth;
+          height = el.clientHeight;
+          entry.fit.fit();
+        }
       });
     };
     const observer = new ResizeObserver(fit);
@@ -52,5 +60,5 @@ export function TerminalView({ sessionKey, active }: { sessionKey: string; activ
     };
   }, [sessionKey, active]);
 
-  return <div ref={ref} className="absolute inset-0 px-1 pt-1" style={{ display: active ? "block" : "none" }} />;
+  return <div ref={ref} className="terminal-output absolute inset-0 overflow-hidden px-1 pt-1" style={{ display: active ? "block" : "none" }} />;
 }

@@ -64,7 +64,9 @@ body {
   height: 100%;
 }
 
-.xterm-viewport {
+.terminal-output .xterm {
+  /* xterm 6 scrolls a virtual buffer through touchScroll, not native pan. */
+  touch-action: none;
   overscroll-behavior: contain;
 }
 

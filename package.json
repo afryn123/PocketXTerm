@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:touch-scroll": "node scripts/test-touch-scroll.mjs",
     "tauri": "tauri",
     "icons": "node scripts/update-icons.mjs"
   },

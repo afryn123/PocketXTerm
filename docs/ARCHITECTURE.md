@@ -75,6 +75,14 @@ and secret, and a React WebView that renders UI. There is no backend server.
 - The terminal uses a bounded flex layout. Its output area shrinks when the
   keyboard opens; the two-row toolbar stays outside the terminal scrollback.
   A resize observer refits xterm and updates the remote PTY dimensions.
+- xterm 6.0's virtual scrollbar lacks touch panning (upstream issue #5489).
+  `touchScroll` batches vertical finger movement once per animation frame.
+  Normal history uses public `scrollLines` with fractional-row accumulation;
+  alternate-screen/mouse protocols use modern pixel wheel events with legacy
+  browser delta fields suppressed. Finger up reveals later lines; finger down
+  reveals older lines. Only normal scrollback receives decaying
+  momentum; interactive programs receive no momentum-generated input. Touch
+  handling is detached on tab changes and never attaches to the key toolbar.
 
 ## Security notes (current state)
 

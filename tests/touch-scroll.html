@@ -1,0 +1,75 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  html, body { margin: 0; overflow: hidden; }
+  #terminal { width: 360px; height: 240px; overflow: hidden; }
+  .xterm { touch-action: none; }
+</style></head>
+<body><div id="terminal"></div><pre id="result">running</pre>
+<script type="module">
+  import { Terminal } from "@xterm/xterm";
+  import "@xterm/xterm/css/xterm.css";
+  import { installTouchScroll } from "/src/features/terminal/services/touchScroll.ts";
+  // Chrome's dump-dom virtual clock advances timers without rendering frames.
+  // Use deterministic frames for this gesture/buffer-direction regression test.
+  window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
+  window.cancelAnimationFrame = id => clearTimeout(id);
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  let dispose;
+  let term;
+  try {
+    term = new Terminal({ cols: 50, rows: 20, fontSize: 10, scrollback: 500 });
+    term.open(document.getElementById("terminal"));
+    dispose = installTouchScroll(term);
+    await new Promise(resolve => term.write(Array.from({ length: 300 }, (_, i) => `test-${i}\r\n`).join(""), resolve));
+    await pause(100);
+    const target = term.element.querySelector(".xterm-screen");
+    const send = (type, y) => {
+      const touch = new Touch({ identifier: 1, target, clientX: 120, clientY: y, pageX: 120, pageY: y });
+      target.dispatchEvent(new TouchEvent(type, {
+        bubbles: true, cancelable: true,
+        touches: type === "touchend" ? [] : [touch],
+        changedTouches: [touch], targetTouches: type === "touchend" ? [] : [touch],
+      }));
+    };
+    const swipe = async (from, to) => {
+      send("touchstart", from);
+      for (let i = 1; i <= 10; i++) {
+        await pause(16);
+        send("touchmove", from + (to - from) * i / 10);
+      }
+      send("touchend", to);
+      await pause(250);
+    };
+    const bottom = term.buffer.active.viewportY;
+    await swipe(50, 190);
+    const older = term.buffer.active.viewportY;
+    assert(older < bottom - 5, `Finger down must show older lines: ${bottom} -> ${older}`);
+    await swipe(190, 50);
+    const newer = term.buffer.active.viewportY;
+    assert(newer > older + 5, `Finger up must show newer lines: ${older} -> ${newer}`);
+    assert(window.scrollY === 0, "The document must stay fixed");
+    const beforeTap = term.buffer.active.viewportY;
+    send("touchstart", 80); send("touchend", 80);
+    await pause(100);
+    assert(term.buffer.active.viewportY === beforeTap, "A tap must not scroll");
+    const input = [];
+    const subscription = term.onData(data => input.push(data));
+    await new Promise(resolve => term.write("\x1b[?1049h", resolve));
+    await pause(50);
+    await swipe(190, 50);
+    assert(input.some(data => data.includes("\x1b[B")), "Finger up in alternate screen must send Down");
+    input.length = 0;
+    await swipe(50, 190);
+    assert(input.some(data => data.includes("\x1b[A")), "Finger down in alternate screen must send Up");
+    subscription.dispose();
+    document.getElementById("result").textContent = JSON.stringify({ passed: true, bottom, older, newer, alternateScreen: true });
+    document.body.dataset.result = "passed";
+  } catch (error) {
+    document.getElementById("result").textContent = String(error);
+    document.body.dataset.result = "failed";
+  } finally {
+    dispose?.(); term?.dispose();
+  }
+</script></body></html>
