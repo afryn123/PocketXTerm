@@ -1,0 +1,25 @@
+import type { ITheme } from "@xterm/xterm";
+
+export const darkTerminalTheme: ITheme = {
+  background: "#0D1117",
+  foreground: "#E6EDF3",
+  cursor: "#58A6FF",
+  cursorAccent: "#0D1117",
+  selectionBackground: "#264F78",
+  black: "#484F58",
+  red: "#FF7B72",
+  green: "#3FB950",
+  yellow: "#D29922",
+  blue: "#58A6FF",
+  magenta: "#BC8CFF",
+  cyan: "#39C5CF",
+  white: "#B1BAC4",
+  brightBlack: "#6E7681",
+  brightRed: "#FFA198",
+  brightGreen: "#56D364",
+  brightYellow: "#E3B341",
+  brightBlue: "#79C0FF",
+  brightMagenta: "#D2A8FF",
+  brightCyan: "#56D4DD",
+  brightWhite: "#F0F6FC",
+};

@@ -1,0 +1,50 @@
+import { useState } from "react";
+import { Server, TerminalSquare } from "lucide-react";
+import { QuickConnect } from "@/features/hosts/components/QuickConnect";
+import { TerminalScreen } from "@/features/terminal/components/TerminalScreen";
+import { useSessions } from "@/features/sessions/store";
+
+type Tab = "connect" | "sessions";
+
+export function App() {
+  const [tab, setTab] = useState<Tab>("connect");
+  const count = useSessions((s) => s.sessions.length);
+  const inTerminal = tab === "sessions" && count > 0;
+
+  return (
+    <div className="flex h-full flex-col">
+      <main className="min-h-0 flex-1 overflow-auto">
+        {tab === "connect" ? (
+          <QuickConnect onConnected={() => setTab("sessions")} />
+        ) : (
+          <TerminalScreen onBack={() => setTab("connect")} onNew={() => setTab("connect")} />
+        )}
+      </main>
+      {/* The terminal gets the full height; navigation returns via its back button. */}
+      {!inTerminal && (
+        <nav className="grid shrink-0 grid-cols-2 border-t border-border bg-surface-2 pb-[env(safe-area-inset-bottom)]">
+          <NavButton icon={<Server size={20} />} label="Connect" active={tab === "connect"} onClick={() => setTab("connect")} />
+          <NavButton
+            icon={<TerminalSquare size={20} />}
+            label={count > 0 ? `Sessions (${count})` : "Sessions"}
+            active={tab === "sessions"}
+            onClick={() => setTab("sessions")}
+          />
+        </nav>
+      )}
+    </div>
+  );
+}
+
+function NavButton(props: { icon: React.ReactNode; label: string; active: boolean; onClick: () => void }) {
+  return (
+    <button
+      onClick={props.onClick}
+      className={`flex flex-col items-center gap-0.5 py-2 text-[11px] ${props.active ? "text-accent" : "text-fg-muted"}`}
+      aria-current={props.active ? "page" : undefined}
+    >
+      {props.icon}
+      {props.label}
+    </button>
+  );
+}
