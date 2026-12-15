@@ -1,50 +1,81 @@
-# Status
+# Status and verification
 
-## Phase 0 — Technical proof of concept
+Last checked: 15 December 2026.
 
-### Verified (2026-12-15, Windows 11 host)
+## Implemented
 
-| Check | Result |
-|---|---|
-| `npm run build` (tsc strict + vite) | pass |
-| `npm test` (vitest) | 13/13 pass — key sequences, TAB = 0x09, modifiers |
-| `cargo fmt --check` | pass |
-| `cargo clippy --all-targets` | 0 warnings |
-| `cargo test` | 12/12 pass — host key verdicts, trust store, param validation, secret redaction, flow control |
-| `tauri android init` | Android project generated (`src-tauri/gen/android`) |
-| `tauri android build --debug --apk --target aarch64` | pass — russh (ring backend) cross-compiles for Android |
-| Install + launch on a physical phone (adb) | app starts, WebView loads, no crash in logcat |
+- SSH password/private-key authentication, interactive PTY, multiple terminal
+  sessions, resize and bounded output flow control.
+- Two fixed rows of mobile terminal keys, with extra keys under the header menu.
+- A **User sessions** list with named saved connections, last-opened timestamps,
+  one-tap reconnect and confirmed deletion. Saving credentials is optional.
+- SQLite records protected by Android Keystore AES-256-GCM, or Windows DPAPI
+  for desktop development. Metadata and credentials are encrypted separately;
+  list responses never contain credentials. There is no plaintext fallback.
+- Persistent encrypted host-key trust. Changed keys and conflicting concurrent
+  trust decisions are rejected.
+- Android private/no-backup storage, disabled cloud backup/device transfer and
+  form autofill. No session database or key file is written to shared storage.
+- Terminal font reduced from 14 to 13 pixels; toolbar labels slightly reduced.
 
-### Not yet verified — needs manual testing on the phone
+## Verified
 
-Each item below is implemented but has **not** been confirmed on a device
-against a real SSH server:
+- `npm run build` and all 13 Vitest key-sequence tests passed.
+- All 20 Rust tests passed on Windows, including 8 storage/security cases using
+  real DPAPI: encryption at rest, metadata-only summaries, optional credentials,
+  corruption and ciphertext swapping, persistence, deletion, query binding and
+  host-key persistence/change rejection.
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` passed.
+- Android arm64 debug APK built and installed on a physical Realme RMX2151,
+  Android 12 / API 31.
+- All 3 Android instrumentation tests passed on that device. They exercised
+  actual Keystore encryption/decryption, random IVs, tamper/context rejection,
+  WebView access rejection, private storage and disabled backups. The integration
+  test saved a dummy profile via native IPC, checked its encrypted SQLite fields,
+  listed metadata, attempted WebView decryption of that valid dummy ciphertext
+  (rejected), opened a session by ID without sending credentials again, checked
+  history and deleted the profile. Its target was local port 1; it did not
+  authenticate to a real SSH server.
+- Runtime directory/file permissions were `0700` / `0600`. The database folder
+  contained only `connections.sqlite3`, with no persistent WAL or key file.
+- Dummy credential markers were absent from retained device logs. The temporary
+  test package was uninstalled; the updated main application remains installed.
+- APK inspection confirmed disabled backups, the native storage plugin, and
+  absence of the instrumentation-only JavaScript bridge in the main app.
+- Saved-session UI was checked at a 360-pixel viewport with a simulated backend.
 
-- [ ] Password login and private key login (plain and encrypted)
-- [ ] Unknown host key prompt → trust → connect; reject → connection refused
-- [ ] Changed host key is blocked (only testable within one app run in Phase 0)
-- [ ] Interactive PTY: `vim`, `htop`, `less`, `tmux`
-- [ ] TAB completion (`cd /va<TAB>`), repeated TAB, Shift+TAB
-- [ ] Ctrl+C during heavy output (`yes`), arrows, Ctrl shortcuts
-- [ ] Soft keyboard show/hide resizes the terminal; rotation
-- [ ] Multiple sessions and switching between them
-- [ ] Large output (`cat` of a big file) stays responsive (flow control)
-- [ ] Android Keystore feasibility for credential storage (not started)
+The debug APK is for testing. Production distribution still requires a signed
+release build; see [RELEASE.md](RELEASE.md).
 
-Use a dedicated test server, never production. A quick one on any Linux box or
-WSL: `sudo apt install openssh-server && sudo systemctl start ssh`.
+## Repeating Android tests
 
-## Known limitations
+First build/install the main debug APK for arm64. Then, from
+`src-tauri/gen/android`, with the Java/Android toolchain configured:
 
-- Host key trust store is in memory: trusted keys are forgotten on restart (you
-  are asked again; nothing is silently trusted). Moves to SQLite in Phase 1.
-- No saved hosts, snippets, settings or credential storage yet (Phase 1/2).
-- Keyboard-interactive login only answers a single hidden prompt with the
-  password; multi-prompt / 2FA flows fail cleanly instead of guessing.
-- No manual reconnect yet; a dropped session must be reopened.
-- Clickable links in terminal output are disabled until a confirmed opener is
-  added.
-- Debug APK is ~180 MB because it includes debug symbols; release builds are
-  stripped and much smaller.
-- Sessions do not survive Android killing the app in the background (no
-  foreground service by design in the MVP).
+```powershell
+.\gradlew.bat :app:assembleArm64DebugAndroidTest -x :app:rustBuildArm64Debug
+adb install -r app/build/outputs/apk/androidTest/arm64/debug/app-arm64-debug-androidTest.apk
+adb shell am instrument -w -e waitForActivitiesToComplete false -e class com.pocketxterm.app.SecureStorageInstrumentedTest com.pocketxterm.app.test/androidx.test.runner.AndroidJUnitRunner
+adb uninstall com.pocketxterm.app.test
+```
+
+The runner argument prevents AndroidX from finishing Tauri's last Activity
+before it reports the results. Tests remove their dummy saved profile and do
+not delete an existing Keystore key or real user profile.
+
+## Remaining limits
+
+- Normal Android uninstall cleanup relies on app-private storage and Android's
+  app/Keystore lifecycle. The main app was not uninstalled during testing, to
+  preserve user data. Reinstall starts empty; backup/transfer is disabled.
+- Encryption does not protect an already compromised/rooted device or an attacker
+  controlling an unlocked app. Temporary plaintext copies are necessary during
+  input and authentication; managed/IPC copies cannot be guaranteed immediate
+  memory erasure. This work is not an independent penetration test.
+- Windows uninstall cleanup is separate from the Android cleanup guarantee.
+  Saved storage is not yet implemented for iOS/Linux/macOS.
+- SFTP, automatic reconnect and biometrics/app locking are not implemented.
+- Android build succeeds with current Gradle/AGP deprecation warnings. Gradle 10
+  requires updating the generated Tauri Gradle integration.
+- Keep the Android project configuration under version control: the native
+  source directory, manifest backup policy and ProGuard rule are required.
