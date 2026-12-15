@@ -16,7 +16,11 @@ Last checked: 15 December 2026.
   trust decisions are rejected.
 - Android private/no-backup storage, disabled cloud backup/device transfer and
   form autofill. No session database or key file is written to shared storage.
-- Terminal font reduced from 14 to 13 pixels; toolbar labels slightly reduced.
+- Terminal font reduced to 10 pixels; toolbar labels limited to 10–12 pixels,
+  while retaining 44-pixel touch targets.
+- Android applies status/navigation/keyboard insets to the native WebView
+  container. The page cannot scroll; only terminal output and connection forms
+  scroll inside their own areas. Native WebView zoom controls are disabled.
 
 ## Verified
 
@@ -43,6 +47,12 @@ Last checked: 15 December 2026.
 - APK inspection confirmed disabled backups, the native storage plugin, and
   absence of the instrumentation-only JavaScript bridge in the main app.
 - Saved-session UI was checked at a 360-pixel viewport with a simulated backend.
+- The updated native keyboard layout and 10-pixel font built successfully, and
+  the updated main APK was installed without clearing app data. The dedicated
+  keyboard/scroll instrumentation test is pending: its first run could not
+  open the IME because the phone screen was off and the keyguard was showing.
+  Repeat with the phone unlocked using class
+  `com.pocketxterm.app.TerminalLayoutInstrumentedTest`.
 
 The debug APK is for testing. Production distribution still requires a signed
 release build; see [RELEASE.md](RELEASE.md).

@@ -3,17 +3,19 @@ import { Server, TerminalSquare } from "lucide-react";
 import { ConnectionsScreen } from "@/features/hosts/components/ConnectionsScreen";
 import { TerminalScreen } from "@/features/terminal/components/TerminalScreen";
 import { useSessions } from "@/features/sessions/store";
+import { useAppViewport } from "./useAppViewport";
 
 type Tab = "connect" | "sessions";
 
 export function App() {
+  useAppViewport();
   const [tab, setTab] = useState<Tab>("connect");
   const count = useSessions((s) => s.sessions.length);
   const inTerminal = tab === "sessions" && count > 0;
 
   return (
     <div className="flex h-full flex-col">
-      <main className="min-h-0 flex-1 overflow-auto">
+      <main className={`min-h-0 flex-1 ${inTerminal ? "overflow-hidden" : "overflow-y-auto overscroll-contain"}`}>
         {tab === "connect" ? (
           <ConnectionsScreen onConnected={() => setTab("sessions")} />
         ) : (

@@ -64,6 +64,18 @@ and secret, and a React WebView that renders UI. There is no backend server.
   handler is registered yet. Local status messages strip control characters
   before being written into the terminal.
 
+## Android terminal layout
+
+- `MainActivity.onWebViewCreate` installs `TerminalLayout`: native content
+  padding handles system bars, cutouts and the docked IME. Insets already
+  applied by the container are forwarded as zero to prevent double padding.
+- The WebView uses `adjustResize`, fixed 100% text zoom and no built-in zoom
+  controls. `useAppViewport` follows the visible viewport height; document
+  scrolling is disabled. Connection forms keep their own scrolling region.
+- The terminal uses a bounded flex layout. Its output area shrinks when the
+  keyboard opens; the two-row toolbar stays outside the terminal scrollback.
+  A resize observer refits xterm and updates the remote PTY dimensions.
+
 ## Security notes (current state)
 
 - Quick Connect clears its credential fields after handing a request to native

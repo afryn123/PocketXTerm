@@ -26,7 +26,7 @@ export function TerminalScreen({ onBack, onNew }: { onBack: () => void; onNew: (
   }
 
   return (
-    <div className="flex h-full flex-col bg-bg">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-bg">
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-surface-2 px-1">
         <IconButton title="Back" onClick={onBack}>
           <ArrowLeft size={18} />

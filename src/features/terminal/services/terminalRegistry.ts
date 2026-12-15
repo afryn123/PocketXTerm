@@ -126,7 +126,7 @@ export type OpenOptions = {
 );
 
 export async function openSession(options: OpenOptions): Promise<string> {
-  const { title, fontSize = 13 } = options;
+  const { title, fontSize = 10 } = options;
   const target = options.saved ?? options.params;
   const key = crypto.randomUUID();
   const term = new Terminal({
