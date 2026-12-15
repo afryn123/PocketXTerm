@@ -1,13 +1,28 @@
 pub mod crypto;
+#[cfg(test)]
+mod tests;
 
-use std::{path::PathBuf, sync::{Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{plugin::{Builder, TauriPlugin}, Manager, Wry};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{
+    plugin::{Builder, TauriPlugin},
+    Manager, Wry,
+};
 use zeroize::Zeroizing;
 
-use crate::{error::{AppError, AppResult}, ssh::{client::{AuthMethod, ConnectParams}, host_key::HostKeyInfo}};
+use crate::{
+    error::{AppError, AppResult},
+    ssh::{
+        client::{AuthMethod, ConnectParams},
+        host_key::HostKeyInfo,
+    },
+};
 use crypto::Protector;
 
 #[derive(Deserialize)]
@@ -54,28 +69,44 @@ pub struct SavedStore {
 
 impl SavedStore {
     pub fn new(protector: Protector, directory: Option<PathBuf>) -> Self {
-        Self { protector, directory: Mutex::new(directory), gate: Mutex::new(()) }
+        Self {
+            protector,
+            directory: Mutex::new(directory),
+            gate: Mutex::new(()),
+        }
     }
 
     fn database(&self) -> AppResult<Connection> {
         let mut directory = self.directory.lock().map_err(|_| AppError::Storage)?;
-        if directory.is_none() { *directory = Some(self.protector.private_directory()?); }
+        if directory.is_none() {
+            *directory = Some(self.protector.private_directory()?);
+        }
         let directory = directory.as_ref().ok_or(AppError::Storage)?;
         std::fs::create_dir_all(directory).map_err(|_| AppError::Storage)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|_| AppError::Storage)?;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| AppError::Storage)?;
         }
         let path = directory.join("connections.sqlite3");
         let db = Connection::open(&path).map_err(|_| AppError::Storage)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|_| AppError::Storage)?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| AppError::Storage)?;
         }
-        db.busy_timeout(Duration::from_secs(5)).map_err(|_| AppError::Storage)?;
-        db.execute_batch("PRAGMA secure_delete = ON;
+        db.busy_timeout(Duration::from_secs(5))
+            .map_err(|_| AppError::Storage)?;
+        let schema_version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|_| AppError::Storage)?;
+        if schema_version > 1 {
+            return Err(AppError::Storage);
+        }
+        db.execute_batch(
+            "PRAGMA secure_delete = ON;
             PRAGMA journal_mode = DELETE;
             PRAGMA trusted_schema = OFF;
             PRAGMA auto_vacuum = FULL;
@@ -86,8 +117,9 @@ impl SavedStore {
             CREATE TABLE IF NOT EXISTS trusted_hosts (
                 id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL
             );
-            PRAGMA user_version = 1;")
-            .map_err(|_| AppError::Storage)?;
+            PRAGMA user_version = 1;",
+        )
+        .map_err(|_| AppError::Storage)?;
         Ok(db)
     }
 
@@ -105,34 +137,59 @@ impl SavedStore {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let name = request.name.trim().to_owned();
         if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
-            return Err(AppError::InvalidInput("session name must be 1–80 characters".into()));
+            return Err(AppError::InvalidInput(
+                "session name must be 1–80 characters".into(),
+            ));
         }
         let connection = ConnectParams {
-            host: request.host.trim().to_owned(), port: request.port,
-            username: request.username.trim().to_owned(), auth: request.auth,
-            cols: 80, rows: 24, timeout_secs: None, keepalive_secs: None, term: None,
+            host: request.host.trim().to_owned(),
+            port: request.port,
+            username: request.username.trim().to_owned(),
+            auth: request.auth,
+            cols: 80,
+            rows: 24,
+            timeout_secs: None,
+            keepalive_secs: None,
+            term: None,
         };
         connection.validate()?;
         let auth_type = match &connection.auth {
             AuthMethod::Password { password } => {
-                if password.len() > 16 * 1024 { return Err(AppError::InvalidInput("password is too large".into())); }
+                if password.len() > 16 * 1024 {
+                    return Err(AppError::InvalidInput("password is too large".into()));
+                }
                 "password"
             }
-            AuthMethod::PrivateKey { private_key, passphrase } => {
-                if private_key.trim().is_empty() || private_key.len() > 256 * 1024 || passphrase.as_ref().is_some_and(|p| p.len() > 16 * 1024) {
-                    return Err(AppError::InvalidInput("private key or passphrase is invalid".into()));
+            AuthMethod::PrivateKey {
+                private_key,
+                passphrase,
+            } => {
+                if private_key.trim().is_empty()
+                    || private_key.len() > 256 * 1024
+                    || passphrase.as_ref().is_some_and(|p| p.len() > 16 * 1024)
+                {
+                    return Err(AppError::InvalidInput(
+                        "private key or passphrase is invalid".into(),
+                    ));
                 }
                 "privateKey"
             }
-        }.to_owned();
+        }
+        .to_owned();
         let profile = StoredConnection {
-            name, host: connection.host, port: connection.port, username: connection.username, auth_type,
+            name,
+            host: connection.host,
+            port: connection.port,
+            username: connection.username,
+            auth_type,
         };
         let id = uuid::Uuid::new_v4().to_string();
         let payload = self.encode(&format!("profile:{id}"), &profile)?;
         let credentials = if request.remember_credentials {
             Some(self.encode(&format!("credential:{id}"), &connection.auth)?)
-        } else { None };
+        } else {
+            None
+        };
         let created_at = now();
         self.database()?.execute("INSERT INTO saved_connections (id, payload, credentials, created_at) VALUES (?1, ?2, ?3, ?4)", params![id, payload, credentials, created_at])
             .map_err(|_| AppError::Storage)?;
@@ -143,28 +200,62 @@ impl SavedStore {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let db = self.database()?;
         let mut statement = db.prepare("SELECT id, payload, created_at, last_used_at, credentials IS NOT NULL FROM saved_connections ORDER BY COALESCE(last_used_at, created_at) DESC, rowid DESC").map_err(|_| AppError::Storage)?;
-        let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?))).map_err(|_| AppError::Storage)?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            })
+            .map_err(|_| AppError::Storage)?;
         rows.map(|row| {
-            let (id, payload, created, used, has_credentials) = row.map_err(|_| AppError::Storage)?;
+            let (id, payload, created, used, has_credentials) =
+                row.map_err(|_| AppError::Storage)?;
             let data: StoredConnection = self.decode(&format!("profile:{id}"), &payload)?;
             Ok(data.summary(id, created, used, has_credentials))
-        }).collect()
+        })
+        .collect()
     }
 
-    pub fn connect_params(&self, id: &str, auth: Option<AuthMethod>, cols: u32, rows: u32) -> AppResult<ConnectParams> {
+    pub fn connect_params(
+        &self,
+        id: &str,
+        auth: Option<AuthMethod>,
+        cols: u32,
+        rows: u32,
+    ) -> AppResult<ConnectParams> {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let db = self.database()?;
-        let (payload, credentials): (Vec<u8>, Option<Vec<u8>>) = db.query_row("SELECT payload, credentials FROM saved_connections WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional().map_err(|_| AppError::Storage)?.ok_or(AppError::SavedConnectionNotFound)?;
+        let (payload, credentials): (Vec<u8>, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT payload, credentials FROM saved_connections WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| AppError::Storage)?
+            .ok_or(AppError::SavedConnectionNotFound)?;
         let profile: StoredConnection = self.decode(&format!("profile:{id}"), &payload)?;
         let auth = match auth {
             Some(auth) => auth,
-            None => self.decode(&format!("credential:{id}"), &credentials.ok_or(AppError::CredentialsRequired)?)?,
+            None => self.decode(
+                &format!("credential:{id}"),
+                &credentials.ok_or(AppError::CredentialsRequired)?,
+            )?,
         };
         let params = ConnectParams {
-            host: profile.host, port: profile.port, username: profile.username,
+            host: profile.host,
+            port: profile.port,
+            username: profile.username,
             auth,
-            cols, rows, timeout_secs: Some(20), keepalive_secs: Some(30), term: None,
+            cols,
+            rows,
+            timeout_secs: Some(20),
+            keepalive_secs: Some(30),
+            term: None,
         };
         params.validate()?;
         Ok(params)
@@ -172,23 +263,42 @@ impl SavedStore {
 
     pub fn mark_used(&self, id: &str) -> AppResult<()> {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
-        self.database()?.execute("UPDATE saved_connections SET last_used_at = ?1 WHERE id = ?2", params![now(), id]).map_err(|_| AppError::Storage)?;
+        self.database()?
+            .execute(
+                "UPDATE saved_connections SET last_used_at = ?1 WHERE id = ?2",
+                params![now(), id],
+            )
+            .map_err(|_| AppError::Storage)?;
         Ok(())
     }
 
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
-        let count = self.database()?.execute("DELETE FROM saved_connections WHERE id = ?1", [id]).map_err(|_| AppError::Storage)?;
-        if count == 0 { return Err(AppError::SavedConnectionNotFound); }
+        let count = self
+            .database()?
+            .execute("DELETE FROM saved_connections WHERE id = ?1", [id])
+            .map_err(|_| AppError::Storage)?;
+        if count == 0 {
+            return Err(AppError::SavedConnectionNotFound);
+        }
         Ok(())
     }
 
     pub fn host_key(&self, host: &str, port: u16) -> AppResult<Option<HostKeyInfo>> {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let id = host_id(host, port);
-        let payload: Option<Vec<u8>> = self.database()?.query_row("SELECT payload FROM trusted_hosts WHERE id = ?1", [&id], |r| r.get(0))
-            .optional().map_err(|_| AppError::Storage)?;
-        payload.map(|p| self.decode(&format!("host:{id}"), &p)).transpose()
+        let payload: Option<Vec<u8>> = self
+            .database()?
+            .query_row(
+                "SELECT payload FROM trusted_hosts WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| AppError::Storage)?;
+        payload
+            .map(|p| self.decode(&format!("host:{id}"), &p))
+            .transpose()
     }
 
     pub fn trust_host(&self, host: &str, port: u16, key: &HostKeyInfo) -> AppResult<()> {
@@ -196,31 +306,72 @@ impl SavedStore {
         let id = host_id(host, port);
         let context = format!("host:{id}");
         let mut db = self.database()?;
-        let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_| AppError::Storage)?;
-        let existing: Option<Vec<u8>> = transaction.query_row("SELECT payload FROM trusted_hosts WHERE id = ?1", [&id], |r| r.get(0)).optional().map_err(|_| AppError::Storage)?;
+        let transaction = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| AppError::Storage)?;
+        let existing: Option<Vec<u8>> = transaction
+            .query_row(
+                "SELECT payload FROM trusted_hosts WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| AppError::Storage)?;
         if let Some(payload) = existing {
             let expected: HostKeyInfo = self.decode(&context, &payload)?;
-            if expected != *key { return Err(AppError::HostKeyRejected("a different key is already trusted for this server".into())); }
+            if expected != *key {
+                return Err(AppError::HostKeyRejected(
+                    "a different key is already trusted for this server".into(),
+                ));
+            }
         } else {
             let payload = self.encode(&context, key)?;
-            transaction.execute("INSERT INTO trusted_hosts (id, payload) VALUES (?1, ?2)", params![id, payload]).map_err(|_| AppError::Storage)?;
+            transaction
+                .execute(
+                    "INSERT INTO trusted_hosts (id, payload) VALUES (?1, ?2)",
+                    params![id, payload],
+                )
+                .map_err(|_| AppError::Storage)?;
         }
         transaction.commit().map_err(|_| AppError::Storage)
     }
 }
 
 impl StoredConnection {
-    fn summary(&self, id: String, created_at: i64, last_used_at: Option<i64>, has_credentials: bool) -> SavedConnection {
-        SavedConnection { id, name: self.name.clone(), host: self.host.clone(), port: self.port,
-            username: self.username.clone(), auth_type: self.auth_type.clone(),
-            has_credentials, created_at, last_used_at }
+    fn summary(
+        &self,
+        id: String,
+        created_at: i64,
+        last_used_at: Option<i64>,
+        has_credentials: bool,
+    ) -> SavedConnection {
+        SavedConnection {
+            id,
+            name: self.name.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            auth_type: self.auth_type.clone(),
+            has_credentials,
+            created_at,
+            last_used_at,
+        }
     }
 }
 
-fn now() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64 }
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 fn host_id(host: &str, port: u16) -> String {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     let digest = Sha256::digest(format!("{host}\0{port}"));
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -229,9 +380,14 @@ pub fn init() -> TauriPlugin<Wry> {
     Builder::new("connection-vault")
         .setup(|app, api| {
             #[cfg(target_os = "android")]
-            let protector = Protector::android(api.register_android_plugin("com.pocketxterm.app", "SecureStoragePlugin")?);
+            let protector = Protector::android(
+                api.register_android_plugin("com.pocketxterm.app", "SecureStoragePlugin")?,
+            );
             #[cfg(not(target_os = "android"))]
-            let protector = { let _ = api; Protector::desktop() };
+            let protector = {
+                let _ = api;
+                Protector::desktop()
+            };
             #[cfg(target_os = "android")]
             let directory = None;
             #[cfg(not(target_os = "android"))]
@@ -243,5 +399,6 @@ pub fn init() -> TauriPlugin<Wry> {
                 known_hosts: Arc::new(crate::ssh::host_key::KnownHosts::persistent(store)),
             });
             Ok(())
-        }).build()
+        })
+        .build()
 }

@@ -1,9 +1,12 @@
 package com.pocketxterm.app
 
 import android.app.Activity
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.view.View
+import android.webkit.WebView
 import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
@@ -24,6 +27,14 @@ class SecureStoragePlugin(private val activity: Activity) : Plugin(activity) {
     private val worker = Executors.newSingleThreadExecutor()
     private val alias = "com.pocketxterm.app.connections.v1"
 
+    override fun load(webView: WebView) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            webView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+        @Suppress("DEPRECATION")
+        webView.settings.saveFormData = false
+    }
+
     private fun nativeOnly(invoke: Invoke): Boolean {
         if (invoke.isContextual) {
             invoke.reject("Secure storage is native-only")
@@ -38,7 +49,9 @@ class SecureStoragePlugin(private val activity: Activity) : Plugin(activity) {
         // Android removes this private directory and this app's Keystore keys
         // on uninstall. noBackupFilesDir is also excluded from backup/transfer.
         val path = File(activity.noBackupFilesDir, "connection-vault")
-        invoke.resolve(JSObject().put("path", path.absolutePath) as JSObject)
+        val result = JSObject()
+        result.put("path", path.absolutePath)
+        invoke.resolve(result)
     }
 
     @Synchronized

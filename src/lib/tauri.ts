@@ -88,7 +88,7 @@ export const ssh = {
     events.onmessage = onEvent;
     const output = new Channel<ArrayBuffer>();
     output.onmessage = onOutput;
-    return invoke<string>("saved_connect", { id, cols, rows, auth: auth ?? null, events, output });
+    return invoke<string>("saved_connect", { request: { id, cols, rows, auth: auth ?? null }, events, output });
   },
   connect(params: ConnectParams, onEvent: (e: SessionEvent) => void, onOutput: (data: ArrayBuffer) => void): Promise<string> {
     const events = new Channel<SessionEvent>();

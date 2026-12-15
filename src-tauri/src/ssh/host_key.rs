@@ -5,9 +5,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::{
+    error::{AppError, AppResult},
+    storage::SavedStore,
+};
 use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
 use serde::{Deserialize, Serialize};
-use crate::{error::{AppError, AppResult}, storage::SavedStore};
 
 /// Identity of a server key as shown to the user and stored once trusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,21 +73,36 @@ pub struct KnownHosts {
 
 impl KnownHosts {
     pub fn persistent(store: Arc<SavedStore>) -> Self {
-        Self { entries: Mutex::default(), store: Some(store) }
+        Self {
+            entries: Mutex::default(),
+            store: Some(store),
+        }
     }
 
     pub fn get(&self, host: &str, port: u16) -> AppResult<Option<HostKeyInfo>> {
         let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(key) = entries.get(&(normalize_host(host), port)) { return Ok(Some(key.clone())); }
+        if let Some(key) = entries.get(&(normalize_host(host), port)) {
+            return Ok(Some(key.clone()));
+        }
         drop(entries);
-        match &self.store { Some(store) => store.host_key(host, port), None => Ok(None) }
+        match &self.store {
+            Some(store) => store.host_key(host, port),
+            None => Ok(None),
+        }
     }
 
     pub fn trust(&self, host: &str, port: u16, info: HostKeyInfo) -> AppResult<()> {
-        if let Some(store) = &self.store { store.trust_host(host, port, &info)?; }
+        if let Some(store) = &self.store {
+            store.trust_host(host, port, &info)?;
+        }
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if entries.get(&(normalize_host(host), port)).is_some_and(|expected| expected != &info) {
-            return Err(AppError::HostKeyRejected("a different key is already trusted for this server".into()));
+        if entries
+            .get(&(normalize_host(host), port))
+            .is_some_and(|expected| expected != &info)
+        {
+            return Err(AppError::HostKeyRejected(
+                "a different key is already trusted for this server".into(),
+            ));
         }
         entries.insert((normalize_host(host), port), info);
         Ok(())
@@ -140,10 +158,14 @@ mod tests {
     #[test]
     fn store_normalizes_hostnames() {
         let store = KnownHosts::default();
-        store.trust("Example.COM", 22, info("ssh-ed25519", "SHA256:a")).unwrap();
+        store
+            .trust("Example.COM", 22, info("ssh-ed25519", "SHA256:a"))
+            .unwrap();
         assert!(store.get("example.com", 22).unwrap().is_some());
         assert!(store.get("example.com", 2222).unwrap().is_none());
-        store.trust("[::1]", 22, info("ssh-ed25519", "SHA256:b")).unwrap();
+        store
+            .trust("[::1]", 22, info("ssh-ed25519", "SHA256:b"))
+            .unwrap();
         assert!(store.get("::1", 22).unwrap().is_some());
     }
 }

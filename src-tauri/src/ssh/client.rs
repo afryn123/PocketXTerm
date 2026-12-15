@@ -30,6 +30,24 @@ pub enum AuthMethod {
     },
 }
 
+impl Drop for AuthMethod {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::Password { password } => password.zeroize(),
+            Self::PrivateKey {
+                private_key,
+                passphrase,
+            } => {
+                private_key.zeroize();
+                if let Some(passphrase) = passphrase {
+                    passphrase.zeroize();
+                }
+            }
+        }
+    }
+}
+
 // Never print secrets, even in debug logs.
 impl std::fmt::Debug for AuthMethod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -144,9 +162,12 @@ impl client::Handler for ClientHandler {
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let presented = HostKeyInfo::from_server_key(server_key);
-        let (known_hosts, host, port) = (Arc::clone(&self.known_hosts), self.host.clone(), self.port);
+        let (known_hosts, host, port) =
+            (Arc::clone(&self.known_hosts), self.host.clone(), self.port);
         let stored = tokio::task::spawn_blocking(move || known_hosts.get(&host, port))
-            .await.map_err(|_| host_storage_error())?.map_err(|_| host_storage_error())?;
+            .await
+            .map_err(|_| host_storage_error())?
+            .map_err(|_| host_storage_error())?;
         match host_key::verify(stored.as_ref(), &presented) {
             Verdict::Trusted => Ok(true),
             Verdict::Mismatch { expected } => {
@@ -174,9 +195,12 @@ impl client::Handler for ClientHandler {
                     Ok(Ok(true))
                 );
                 if accepted {
-                    let (known_hosts, host, port) = (Arc::clone(&self.known_hosts), self.host.clone(), self.port);
+                    let (known_hosts, host, port) =
+                        (Arc::clone(&self.known_hosts), self.host.clone(), self.port);
                     tokio::task::spawn_blocking(move || known_hosts.trust(&host, port, presented))
-                        .await.map_err(|_| host_storage_error())?.map_err(|_| host_storage_error())?;
+                        .await
+                        .map_err(|_| host_storage_error())?
+                        .map_err(|_| host_storage_error())?;
                 }
                 self.events.state(ConnectionState::Connecting, None);
                 Ok(accepted)
@@ -197,7 +221,9 @@ impl client::Handler for ClientHandler {
 }
 
 fn host_storage_error() -> russh::Error {
-    russh::Error::IO(std::io::Error::other("secure host key storage is unavailable"))
+    russh::Error::IO(std::io::Error::other(
+        "secure host key storage is unavailable",
+    ))
 }
 
 /// Opens the TCP connection, verifies the host key and authenticates.

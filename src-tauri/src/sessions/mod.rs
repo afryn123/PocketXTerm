@@ -168,19 +168,25 @@ async fn run_session(
     // Connect, but stay responsive to Close and remember the latest size.
     // The size lives outside `params`, which the connect future borrows.
     let (mut cols, mut rows) = (params.cols, params.rows);
-    let connecting = client::connect_and_authenticate(&params, known_hosts, prompt, events.clone());
-    tokio::pin!(connecting);
-    let handle = loop {
-        tokio::select! {
-            res = &mut connecting => break res?,
-            cmd = input.recv() => match cmd {
-                Some(SessionInput::Resize { cols: c, rows: r }) => { cols = c; rows = r; }
-                // Keystrokes before the shell exists are discarded on purpose.
-                Some(SessionInput::Data(_)) => {}
-                Some(SessionInput::Close) | None => return Ok(PumpExit::Local),
-            },
+    let handle = {
+        let connecting =
+            client::connect_and_authenticate(&params, known_hosts, prompt, events.clone());
+        tokio::pin!(connecting);
+        loop {
+            tokio::select! {
+                res = &mut connecting => break res?,
+                cmd = input.recv() => match cmd {
+                    Some(SessionInput::Resize { cols: c, rows: r }) => { cols = c; rows = r; }
+                    // Keystrokes before the shell exists are discarded on purpose.
+                    Some(SessionInput::Data(_)) => {}
+                    Some(SessionInput::Close) | None => return Ok(PumpExit::Local),
+                },
+            }
         }
     };
+    // AuthMethod::drop erases credential strings after authentication, rather
+    // than keeping them alive for the entire interactive shell session.
+    drop(params.auth);
 
     let term = params.term.as_deref().unwrap_or(DEFAULT_TERM);
     let channel = terminal::open_shell(&handle, term, cols, rows).await?;

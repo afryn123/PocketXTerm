@@ -11,9 +11,8 @@ use tracing_subscriber::EnvFilter;
 pub fn run() {
     // Logs never include credentials, key material or terminal contents.
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,russh=warn")),
-        )
+        // Do not allow RUST_LOG to enable SSH packet/authentication tracing.
+        .with_env_filter(EnvFilter::new("info,russh=warn"))
         .with_ansi(false)
         .try_init();
 

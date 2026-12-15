@@ -87,7 +87,7 @@ body,
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: clamp(11px, 3.4vw, 15px);
+  font-size: clamp(10.5px, 3.2vw, 14px);
   font-weight: 650;
   line-height: 1;
   touch-action: manipulation;

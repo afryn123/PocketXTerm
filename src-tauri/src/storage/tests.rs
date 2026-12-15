@@ -1,0 +1,201 @@
+#![cfg(windows)]
+use super::*;
+
+fn fixture() -> (tempfile::TempDir, SavedStore) {
+    let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-vaults");
+    std::fs::create_dir_all(&parent).unwrap();
+    let directory = tempfile::tempdir_in(parent.canonicalize().unwrap()).unwrap();
+    let store = SavedStore::new(Protector::desktop(), Some(directory.path().to_owned()));
+    (directory, store)
+}
+
+fn request(remember_credentials: bool) -> SaveConnection {
+    SaveConnection {
+        name: "Production".into(),
+        host: "private-host.example".into(),
+        port: 2222,
+        username: "deployment".into(),
+        auth: AuthMethod::Password {
+            password: "test-secret-not-for-production-7c985f".into(),
+        },
+        remember_credentials,
+    }
+}
+
+fn contains(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|part| part == needle.as_bytes())
+}
+
+#[test]
+fn password_and_profile_are_encrypted_and_summary_never_exposes_auth() {
+    let (directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    assert!(saved.has_credentials);
+    let listed = store.list().unwrap();
+    assert_eq!(listed[0].id, saved.id);
+    let summary = serde_json::to_value(&listed[0]).unwrap();
+    for field in [
+        "auth",
+        "password",
+        "privateKey",
+        "passphrase",
+        "credentials",
+    ] {
+        assert!(summary.get(field).is_none());
+    }
+    let bytes = std::fs::read(directory.path().join("connections.sqlite3")).unwrap();
+    for marker in [
+        "test-secret-not-for-production-7c985f",
+        "private-host.example",
+        "deployment",
+    ] {
+        assert!(!contains(&bytes, marker));
+    }
+    let params = store.connect_params(&saved.id, None, 80, 24).unwrap();
+    assert!(
+        matches!(&params.auth, AuthMethod::Password { password } if password == "test-secret-not-for-production-7c985f")
+    );
+}
+
+#[test]
+fn metadata_only_saving_discards_credentials_and_requires_a_new_password() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(false)).unwrap();
+    assert!(!saved.has_credentials);
+    assert!(matches!(
+        store.connect_params(&saved.id, None, 80, 24),
+        Err(AppError::CredentialsRequired)
+    ));
+    let params = store
+        .connect_params(
+            &saved.id,
+            Some(AuthMethod::Password {
+                password: "temporary".into(),
+            }),
+            80,
+            24,
+        )
+        .unwrap();
+    assert!(matches!(&params.auth, AuthMethod::Password { password } if password == "temporary"));
+    assert!(
+        !store.list().unwrap()[0].has_credentials,
+        "one-time credentials must not become persisted"
+    );
+}
+
+#[test]
+fn private_key_and_passphrase_are_encrypted() {
+    let (directory, store) = fixture();
+    let mut input = request(true);
+    input.auth = AuthMethod::PrivateKey {
+        private_key: "TEST-PRIVATE-KEY-6a119d".into(),
+        passphrase: Some("TEST-PASSPHRASE-9842af".into()),
+    };
+    let saved = store.save(input).unwrap();
+    let bytes = std::fs::read(directory.path().join("connections.sqlite3")).unwrap();
+    assert!(!contains(&bytes, "TEST-PRIVATE-KEY-6a119d"));
+    assert!(!contains(&bytes, "TEST-PASSPHRASE-9842af"));
+    let params = store.connect_params(&saved.id, None, 80, 24).unwrap();
+    assert!(
+        matches!(&params.auth, AuthMethod::PrivateKey { private_key, passphrase } if private_key == "TEST-PRIVATE-KEY-6a119d" && passphrase.as_deref() == Some("TEST-PASSPHRASE-9842af"))
+    );
+}
+
+#[test]
+fn listing_never_decrypts_credentials_and_damaged_credentials_fail_closed() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    store
+        .database()
+        .unwrap()
+        .execute(
+            "UPDATE saved_connections SET credentials = ?1 WHERE id = ?2",
+            params![vec![0u8; 64], saved.id],
+        )
+        .unwrap();
+    assert_eq!(
+        store.list().unwrap().len(),
+        1,
+        "listing must not read credential plaintext"
+    );
+    assert!(matches!(
+        store.connect_params(&saved.id, None, 80, 24),
+        Err(AppError::Storage)
+    ));
+}
+
+#[test]
+fn ciphertext_cannot_be_swapped_between_records_or_record_types() {
+    let (_directory, store) = fixture();
+    let first = store.save(request(true)).unwrap();
+    let second = store.save(request(true)).unwrap();
+    let db = store.database().unwrap();
+    db.execute("UPDATE saved_connections SET credentials = (SELECT credentials FROM saved_connections WHERE id = ?1) WHERE id = ?2", params![first.id, second.id]).unwrap();
+    assert!(matches!(
+        store.connect_params(&second.id, None, 80, 24),
+        Err(AppError::Storage)
+    ));
+    db.execute(
+        "UPDATE saved_connections SET credentials = payload WHERE id = ?1",
+        [&first.id],
+    )
+    .unwrap();
+    assert!(matches!(
+        store.connect_params(&first.id, None, 80, 24),
+        Err(AppError::Storage)
+    ));
+}
+
+#[test]
+fn profile_survives_reopening_then_delete_removes_its_credentials() {
+    let (directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    let reopened = SavedStore::new(Protector::desktop(), Some(directory.path().to_owned()));
+    assert_eq!(reopened.list().unwrap()[0].id, saved.id);
+    reopened.mark_used(&saved.id).unwrap();
+    assert!(reopened.list().unwrap()[0].last_used_at.is_some());
+    reopened.delete(&saved.id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert!(matches!(
+        store.connect_params(&saved.id, None, 80, 24),
+        Err(AppError::SavedConnectionNotFound)
+    ));
+}
+
+#[test]
+fn trusted_keys_persist_and_cannot_be_replaced_or_reused_on_another_port() {
+    let (directory, store) = fixture();
+    let first = HostKeyInfo {
+        algorithm: "ssh-ed25519".into(),
+        fingerprint: "SHA256:first".into(),
+    };
+    let second = HostKeyInfo {
+        fingerprint: "SHA256:changed".into(),
+        ..first.clone()
+    };
+    store.trust_host("[2001:DB8::1]", 22, &first).unwrap();
+    let reopened = SavedStore::new(Protector::desktop(), Some(directory.path().to_owned()));
+    assert_eq!(
+        reopened.host_key("2001:db8::1", 22).unwrap(),
+        Some(first.clone())
+    );
+    assert!(reopened.host_key("2001:db8::1", 2222).unwrap().is_none());
+    assert!(matches!(
+        reopened.trust_host("2001:db8::1", 22, &second),
+        Err(AppError::HostKeyRejected(_))
+    ));
+    assert_eq!(reopened.host_key("2001:db8::1", 22).unwrap(), Some(first));
+}
+
+#[test]
+fn query_parameters_cannot_delete_other_profiles() {
+    let (_directory, store) = fixture();
+    store.save(request(true)).unwrap();
+    assert!(matches!(
+        store.delete("' OR 1=1 --"),
+        Err(AppError::SavedConnectionNotFound)
+    ));
+    assert_eq!(store.list().unwrap().len(), 1);
+}

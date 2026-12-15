@@ -5,7 +5,7 @@ and secret, and a React WebView that renders UI. There is no backend server.
 
 ```
 ┌──────────────── WebView (React + xterm.js) ────────────────┐
-│ QuickConnect ── openSession() ── terminalRegistry          │
+│ Saved sessions / QuickConnect ── terminalRegistry         │
 │                                   │  xterm.js per session  │
 │  invoke(ssh_write/resize/ack) ────┤  (kept outside React)  │
 │  Channel<SessionEvent>  ◄─────────┤                        │
@@ -17,7 +17,8 @@ and secret, and a React WebView that renders UI. There is no backend server.
 │ sessions/         SessionManager: id → {input tx, flow,    │
 │                   host-key prompt}; one task per session   │
 │ ssh/client.rs     russh Handler, host key check, auth      │
-│ ssh/host_key.rs   TOFU decision logic + trust store        │
+│ storage/         encrypted SQLite + platform protection   │
+│ ssh/host_key.rs   persistent TOFU trust store              │
 │ ssh/terminal.rs   PTY shell pump, ordered input, flow ctl  │
 └────────────────────────────────────────────────────────────┘
 ```
@@ -65,13 +66,42 @@ and secret, and a React WebView that renders UI. There is no backend server.
 
 ## Security notes (current state)
 
-- Secrets are only in the connect request; `Debug` for `AuthMethod` redacts
-  them and nothing logs request bodies. Quick Connect clears its form state.
+- Quick Connect clears its credential fields after handing a request to native
+  code. Saving is explicit; remembering credentials can be unchecked.
+- Saved-session lists contain metadata only. There is no command to read stored
+  credentials back into the WebView. `saved_connect` takes a profile ID and
+  decrypts credentials in native code; the saved target cannot be overridden.
+- Profile metadata, credentials, and trusted host keys are encrypted separately
+  before entering SQLite. Listing profiles does not decrypt credential records.
+  Record IDs and timestamps are readable; this is record-level authenticated
+  encryption, not whole-file SQLCipher encryption.
+- Android uses AES-256-GCM with fresh random IVs and a non-exportable Android
+  Keystore key. Record type and ID are authenticated as associated data. Native
+  crypto commands reject calls originating from a WebView, even if invoked via
+  the plugin command bridge. Keystore work runs outside the UI thread.
+- Windows development builds use DPAPI scoped to the current Windows user with
+  record type and ID bound as optional entropy. Other desktop platforms refuse
+  saved storage until an OS protector is implemented; there is no plaintext fallback.
+- On Android, `connections.sqlite3` lives inside the application's internal
+  `noBackupFilesDir/connection-vault`. It is not written to shared storage.
+  Cloud backup, device transfer and WebView form autofill are disabled. Normal
+  Android uninstall removes the private app data and its Keystore keys; reinstall
+  starts with an empty list. No uninstall receiver or background cleanup service
+  is needed. Windows app-data cleanup is not covered by this Android guarantee.
+- SQLite queries bind parameters. `secure_delete` is enabled, rollback journaling
+  avoids a persistent WAL, and automatic vacuum reclaims deleted records.
+- Storage errors are generic and never include payloads. Auth debug output is
+  redacted; raw key parsing/SSH errors are not propagated. SSH trace logging is
+  not enabled by environment variables. Owned Rust credential strings and native
+  crypto byte buffers are erased when no longer needed. Managed runtime and IPC
+  string copies cannot be guaranteed to be immediately erased from memory.
+- One-tap access trusts the current device user. An attacker who controls the
+  unlocked app, injects frontend code, roots the device, or compromises the OS
+  can still act as that user. Encryption at rest does not eliminate those risks.
 - The capability file grants only `core:default`; no shell/fs/http plugins are
   exposed to the WebView. CSP restricts scripts to the app bundle.
 - `freezePrototype` remains disabled (Tauri's default): xterm.js assigns an own
   `toString` property during module initialization, which throws when the
   inherited `Object.prototype.toString` is frozen and prevents the UI loading.
-- **Phase 0 limitation**: the host key trust store is in memory, so trusted
-  keys are forgotten when the app restarts (you are asked again, never
-  silently trusted). Phase 1 moves it to SQLite.
+- Host keys persist in the encrypted SQLite store. A changed key is still blocked;
+  concurrent trust prompts cannot overwrite an already trusted different key.

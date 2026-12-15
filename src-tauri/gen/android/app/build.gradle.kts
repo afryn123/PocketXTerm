@@ -17,6 +17,7 @@ val tauriProperties = Properties().apply {
 android {
     compileSdk = 37
     namespace = "com.pocketxterm.app"
+    sourceSets.getByName("main").java.srcDir("../../../android")
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.pocketxterm.app"

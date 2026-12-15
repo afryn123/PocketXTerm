@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Server, TerminalSquare } from "lucide-react";
-import { QuickConnect } from "@/features/hosts/components/QuickConnect";
+import { ConnectionsScreen } from "@/features/hosts/components/ConnectionsScreen";
 import { TerminalScreen } from "@/features/terminal/components/TerminalScreen";
 import { useSessions } from "@/features/sessions/store";
 
@@ -15,7 +15,7 @@ export function App() {
     <div className="flex h-full flex-col">
       <main className="min-h-0 flex-1 overflow-auto">
         {tab === "connect" ? (
-          <QuickConnect onConnected={() => setTab("sessions")} />
+          <ConnectionsScreen onConnected={() => setTab("sessions")} />
         ) : (
           <TerminalScreen onBack={() => setTab("connect")} onNew={() => setTab("connect")} />
         )}

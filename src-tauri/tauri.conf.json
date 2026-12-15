@@ -15,7 +15,8 @@
         "title": "PocketXterm",
         "width": 420,
         "height": 860,
-        "resizable": true
+        "resizable": true,
+        "generalAutofillEnabled": false
       }
     ],
     "security": {
