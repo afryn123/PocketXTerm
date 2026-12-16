@@ -9,7 +9,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { errorMessage, ssh, type AuthMethod, type ConnectParams, type SavedConnection, type SessionEvent } from "@/lib/tauri";
-import { getSession, useSessions } from "@/features/sessions/store";
+import { getSession, isLive, useSessions } from "@/features/sessions/store";
 import { applyModifiers, type Modifiers, NO_MODIFIERS } from "../keys";
 import { darkTerminalTheme } from "../theme";
 import { localShell, decodeLocalOutput } from "./localShell";
@@ -100,6 +100,9 @@ function handleEvent(key: string, ev: SessionEvent) {
   const e = entries.get(key);
   switch (ev.type) {
     case "state":
+      // Once the user has closed a tab, late events from a cancelled
+      // handshake must not bring it back to "connecting".
+      if (!isLive(getSession(key)?.state ?? "closed")) break;
       update(key, {
         state: ev.state,
         message: ev.message,
@@ -237,6 +240,11 @@ export async function openSession(options: OpenOptions): Promise<string> {
       ? await ssh.connectSaved(saved.id, term.cols, term.rows, "auth" in options ? options.auth : undefined, onEvent, onData)
       : await ssh.connect({ ...params!, cols: term.cols, rows: term.rows }, onEvent, onData));
     useSessions.getState().update(key, { sessionId });
+    // Power was pressed before the backend returned the session id.
+    if (!isLive(getSession(key)?.state ?? "closed")) {
+      await ssh.disconnect(sessionId).catch(() => undefined);
+      return key;
+    }
     if (resume) await ssh.attach(sessionId, onEvent, onData);
     // The view may have been fitted before the id existed.
     void ssh.resize(sessionId, term.cols, term.rows).catch(() => undefined);
@@ -248,10 +256,18 @@ export async function openSession(options: OpenOptions): Promise<string> {
 }
 
 export async function closeSession(key: string) {
+  const session = getSession(key);
   const id = backendId(key);
   if (id) {
-    if (getSession(key)?.kind === "local") { await localShell.close(id).catch(() => undefined); }
+    if (session?.kind === "local") { await localShell.close(id).catch(() => undefined); }
     else await ssh.disconnect(id).catch(() => undefined);
+  }
+  // The backend stops a session as soon as it is asked to (or it already
+  // ended, e.g. while the UI was rebuilt during a browser sign-in). Do not
+  // depend on a "closed" event that may never reach this WebView.
+  if (session && isLive(getSession(key)?.state ?? "closed")) {
+    useSessions.getState().update(key, { state: "closed", message: null, hostKeyPrompt: null });
+    entries.get(key)?.term.write("\r\n\x1b[33m[PocketXterm] session closed\x1b[0m\r\n");
   }
 }
 
@@ -323,6 +339,12 @@ export function recoverSessions(): Promise<number> {
             (event) => { if (entry.generation === generation) handleEvent(existing.key, event); },
             (data) => { if (entry.generation === generation) onOutput(existing.key, data); });
         }
+      }
+    }
+    const ids = new Set(live.map((s) => s.id));
+    for (const s of useSessions.getState().sessions) {
+      if (s.sessionId && !ids.has(s.sessionId) && isLive(s.state)) {
+        useSessions.getState().update(s.key, { state: "closed", message: "the session ended while the app was in the background", hostKeyPrompt: null });
       }
     }
     return restored;
