@@ -42,6 +42,12 @@ android {
             }
         }
         getByName("release") {
+            // Beta only: PX_BETA_DEBUG_SIGNING=1 signs the release build with this
+            // machine's debug key so it updates existing debug installs in place
+            // and matches the companion. Real releases use RELEASE.md signing.
+            if (System.getenv("PX_BETA_DEBUG_SIGNING") == "1") {
+                signingConfig = signingConfigs.getByName("debug")
+            }
             optimization {
                enable = true
             }

@@ -8,6 +8,14 @@ android {
     defaultConfig { applicationId = "com.pocketxterm.local"; minSdk = 24; targetSdk = 37; versionCode = 1; versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     sourceSets.getByName("main").jniLibs.srcDir("build/native")
+    buildTypes {
+        getByName("release") {
+            // Must match the main app's certificate (see app/build.gradle.kts).
+            if (System.getenv("PX_BETA_DEBUG_SIGNING") == "1") {
+                signingConfig = signingConfigs.getByName("debug")
+            }
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 }
 }
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8 } }
