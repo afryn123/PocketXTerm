@@ -27,6 +27,9 @@ pub struct FlowControl {
 }
 
 impl FlowControl {
+    pub fn reset(&self) {
+        self.ack(usize::MAX);
+    }
     pub fn sent(&self, n: usize) {
         self.unacked.fetch_add(n, Ordering::AcqRel);
     }

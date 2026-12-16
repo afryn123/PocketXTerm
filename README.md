@@ -68,3 +68,37 @@ protection boundaries.
 - [Windows 11 setup](docs/SETUP-WINDOWS.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Status, tests and known limitations](docs/STATUS.md)
+
+## Local terminal and background uploads
+
+**Local terminal** opens `/system/bin/sh` with a real PTY on Android. Install the
+matching `PocketXTerm Local Shell` companion APK first. The companion has its own
+Android UID and private HOME, so shell commands cannot read the main app's SSH
+vault or use its Keystore key. This is a basic Android shell; Termux package
+management and a Linux distribution are not included.
+
+While sessions run, an ongoing notification opens the app or **Stop all** closes
+sessions, cancels transfers and exits after cleanup. Android or OEM battery
+policies can still stop the process; a force-stop cannot preserve a live shell.
+
+For uploads, use the upload button next to a saved session. Connect to that server
+once to verify its host key, choose a file/folder, enter an existing remote folder,
+and start. SFTP uses a separate connection, so transfer cancellation does not
+close the interactive terminal. The fixed transfer strip and Android notifications
+show progress and offer Cancel. Folder totals remain unknown during enumeration.
+
+### Local file/folder permissions
+
+Android's Storage Access Framework picker grants read access only to the chosen
+file or folder tree. The app requests no broad storage or write permission.
+Selected URIs stay native; file contents are streamed without copying a whole
+file into memory or passing it through JavaScript. The grant is released after
+completion/cancellation or composer dismissal. Startup revokes grants left by a
+previous process crash. Android 13+ also asks for notification permission.
+
+Files selected for upload remain yours and are never deleted locally. The vault,
+transfer ledger, cache and local shell HOME use each package's private storage.
+To remove the whole installation and its private data, uninstall **both**
+PocketXterm and PocketXTerm Local Shell; uninstalling the main APK does not
+uninstall the separate companion package. Copies already uploaded to a server
+remain there.

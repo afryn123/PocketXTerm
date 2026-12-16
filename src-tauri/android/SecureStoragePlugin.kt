@@ -23,7 +23,8 @@ import javax.crypto.spec.GCMParameterSpec
 
 /** No JS-facing decryption API: only context-free calls from Rust are accepted. */
 @TauriPlugin
-class SecureStoragePlugin(private val activity: Activity) : Plugin(activity) {
+class SecureStoragePlugin(activity: Activity) : Plugin(AppPluginActivity(activity)) {
+    private val context = activity.applicationContext
     private val worker = Executors.newSingleThreadExecutor()
     private val alias = "com.pocketxterm.app.connections.v1"
 
@@ -48,7 +49,7 @@ class SecureStoragePlugin(private val activity: Activity) : Plugin(activity) {
         if (!nativeOnly(invoke)) return
         // Android removes this private directory and this app's Keystore keys
         // on uninstall. noBackupFilesDir is also excluded from backup/transfer.
-        val path = File(activity.noBackupFilesDir, "connection-vault")
+        val path = File(context.noBackupFilesDir, "connection-vault")
         val result = JSObject()
         result.put("path", path.absolutePath)
         invoke.resolve(result)
@@ -122,7 +123,5 @@ class SecureStoragePlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    override fun onDestroy(activity: AppCompatActivity) {
-        worker.shutdown()
-    }
+    // This worker belongs to the vault, not to an individual UI Activity.
 }

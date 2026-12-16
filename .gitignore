@@ -3,6 +3,8 @@ dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 src-tauri/gen/android/app/build/
+src-tauri/gen/android/local-shell/build/
+tests/.sftp-fixture/
 src-tauri/gen/android/.gradle/
 src-tauri/gen/android/build/
 src-tauri/gen/android/local.properties
@@ -13,3 +15,4 @@ src-tauri/gen/android/keystore.properties
 .env
 .env.*
 .DS_Store
+/beta-app

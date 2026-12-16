@@ -1,0 +1,36 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+android {
+    namespace = "com.pocketxterm.local"
+    compileSdk = 37
+    defaultConfig { applicationId = "com.pocketxterm.local"; minSdk = 24; targetSdk = 37; versionCode = 1; versionName = "0.1.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    sourceSets.getByName("main").jniLibs.srcDir("build/native")
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 }
+}
+kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8 } }
+dependencies {
+    androidTestImplementation("androidx.test.ext:junit:1.1.4")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
+}
+val shellSdk = System.getenv("ANDROID_HOME") ?: "${System.getenv("LOCALAPPDATA")}/Android/Sdk"
+val shellClang = file("$shellSdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe")
+val nativePty = tasks.register("nativePty") {
+    val compiler = shellClang.absolutePath
+    val source = file("src/main/cpp/pty.c")
+    inputs.file(source)
+    val output = layout.buildDirectory.dir("native")
+    outputs.dir(output)
+    doLast {
+        for ((abi, target) in mapOf("arm64-v8a" to "aarch64-linux-android24", "armeabi-v7a" to "armv7a-linux-androideabi24", "x86_64" to "x86_64-linux-android24", "x86" to "i686-linux-android24")) {
+            val folder = output.get().dir(abi).asFile.apply { mkdirs() }
+            val process = ProcessBuilder(compiler, "--target=$target", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,-z,max-page-size=16384", source.absolutePath, "-o", folder.resolve("liblocalpty.so").absolutePath)
+                .redirectErrorStream(true).start()
+            val result = process.inputStream.bufferedReader().readText()
+            check(process.waitFor() == 0) { result }
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(nativePty) }

@@ -78,3 +78,20 @@ adb install -r src-tauri\gen\android\app\build\outputs\apk\universal\release\app
   `cargo test` all pass.
 - Tested on a physical device: connect, TOFU prompt, vim, htop, TAB completion,
   rotation, keyboard show/hide.
+
+## Local shell companion APK
+
+Build the companion too (from `src-tauri/gen/android`):
+
+```powershell
+.\gradlew.bat :local-shell:assembleDebug
+# output: local-shell/build/outputs/apk/debug/local-shell-debug.apk
+```
+
+For production, apply the same release signing configuration shown above to
+`local-shell/build.gradle.kts`, then run `:local-shell:assembleRelease`.
+The two production APKs **must use the same certificate**; the main app refuses
+to bind a differently signed companion. Distribute both release APKs together.
+A debug-signed installed package cannot be updated by a different release key.
+Do not uninstall a user's current main app to work around that mismatch without
+first arranging for their saved data; Android removes its vault and Keystore key.

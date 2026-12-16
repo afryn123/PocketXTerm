@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Minimal permissions for the main window. App commands are registered in lib.rs; no shell, fs or http plugins are exposed to the WebView.",
-  "windows": ["main"],
+  "windows": ["main", "main-*"],
   "permissions": ["core:default"]
 }

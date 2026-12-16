@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <permission android:name="com.pocketxterm.local.BIND_SHELL" android:protectionLevel="signature" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="PocketXTerm Local Shell" android:allowBackup="false" android:fullBackupContent="false" android:usesCleartextTraffic="false">
+        <service android:name=".ShellService" android:exported="true" android:permission="com.pocketxterm.local.BIND_SHELL" />
+    </application>
+</manifest>

@@ -125,3 +125,55 @@ and secret, and a React WebView that renders UI. There is no backend server.
   inherited `Object.prototype.toString` is frozen and prevents the UI loading.
 - Host keys persist in the encrypted SQLite store. A changed key is still blocked;
   concurrent trust prompts cannot overwrite an already trusted different key.
+
+## Background ownership and local isolation (16 December 2026)
+
+- The native registry owns live SSH connections independently of an Activity.
+  UI channels detach on pause, native output history is bounded to 256 KiB per
+  session, and a recreated WebView reattaches from this history. Cancellation
+  interrupts pending network operations as well as an idle shell. Active native
+  SSH sessions are capped at eight; terminal tabs, including closed tabs, at 16.
+- Local PTYs run in the signature-protected `com.pocketxterm.local` companion
+  service under a separate UID. The Binder service also checks the caller UID
+  against the exact main package. The main bridge verifies matching certificates.
+  No shared UID, main-app environment, credentials or arbitrary shell RPC runs
+  inside the vault process. Process groups, children, descriptors and bounded
+  output rings are cleaned when sessions end or the controlling Binder dies.
+- An Android foreground service owns interactive sessions and notifications.
+  API 34+ transfers use a user-initiated data-transfer JobService; older Android
+  versions use the foreground service. Jobs wait for OS ownership before IO.
+  No automatic restart or reauthentication occurs after process death.
+
+## File and folder permission boundary
+
+- SAF ACTION_OPEN_DOCUMENT / ACTION_OPEN_DOCUMENT_TREE requests READ and
+  PERSISTABLE flags, without WRITE, READ_EXTERNAL_STORAGE or MANAGE_EXTERNAL_STORAGE.
+  Grants cover the selection, not the entire device. Normal cleanup releases
+  them; a new process revokes orphaned grants because uploads do not auto-resume.
+- Kotlin keeps URI/cursor traversal native. A random selection ID is claimed by
+  one native owner token; UI dismissal cannot revoke an already claimed upload.
+  Cursors have cancellation signals, a maximum depth of 32 and 100,000 entries.
+  Detached file descriptors transfer ownership exactly once into Rust File.
+- SFTP uploads use independent SSH connections and the same strict saved host-key
+  checks. Credentials are loaded from the encrypted vault only when a queue slot
+  is available. There are at most eight queued/active jobs and two concurrent
+  uploads/read workers. Chunks are 64 KiB; IO has timeouts and cancellation.
+  Android source pipes use nonblocking reads and polling so a silent provider
+  cannot retain a blocked worker after cancellation.
+- Remote directories reject symlink/conflicting entries. Existing files are
+  never intentionally replaced. Uploads use an exclusive mode-0600 UUID partial
+  file and rename after completion. Completed files remain on cancellation.
+  Servers without atomic no-replace rename still control remote filesystem races;
+  the SSH server is trusted for remote filesystem semantics.
+- Transfer metadata and partial paths are authenticated/encrypted in SQLite,
+  without storing credentials or source URIs in the ledger. On restart unfinished
+  jobs become interrupted; a retained partial can be cleaned explicitly before
+  its saved profile is removed. Recent completed history is bounded to 50.
+- Notification PendingIntents are immutable and target nonexported components.
+  Notifications omit credentials, hostnames and file paths, and use private
+  lock-screen visibility. Production APKs for both packages must share the same
+  signing certificate. Uninstall both packages to remove both private sandboxes.
+
+These bounds and tests reduce specific resource and credential risks; they do
+not guarantee protection from a rooted/compromised device, a malicious document
+provider stuck inside kernel IO, OEM process killing, or undiscovered defects.

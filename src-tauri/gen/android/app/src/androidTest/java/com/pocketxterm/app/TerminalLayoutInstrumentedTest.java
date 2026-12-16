@@ -103,11 +103,10 @@ public class TerminalLayoutInstrumentedTest {
         // Capture the two new channel callbacks for this dummy transient
         // localhost:1 session. No profile is saved and no remote host is used.
         // Feed numbered output through the real channel parser and xterm.
-        js(webView, "(()=>{const callbacks=window.__TAURI_INTERNALS__.callbacks;const original=callbacks.set;const captured=[];let index=0;window.__layoutRestore=()=>{callbacks.set=original;delete window.__layoutFeed;delete window.__layoutRestore;};callbacks.set=function(id,callback){if(captured.length<2)captured.push(callback);return original.call(this,id,callback);};window.__layoutFeed=text=>{if(captured.length!==2)throw new Error('Missing output channel');callbacks.set=original;captured[1]({index:index++,message:new TextEncoder().encode(text).buffer});};})()");
         js(webView, "if(!document.querySelector('form'))[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='New')?.click()");
         waitFor(webView, "document.querySelector('input[placeholder=\"server.example.com\"]')");
         js(webView, "(()=>{const set=(q,v)=>{const e=document.querySelector(q);Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));};set('input[placeholder=\"server.example.com\"]','127.0.0.1');set('input[inputmode=\"numeric\"]','1');set('input[placeholder=\"root\"]','keyboard-test');})()");
-        js(webView, "document.querySelector('form button[type=submit]').click()");
+        js(webView, "(()=>{const callbacks=window.__TAURI_INTERNALS__.callbacks;const original=callbacks.set;const captured=[];let index=0;window.__layoutRestore=()=>{callbacks.set=original;delete window.__layoutFeed;delete window.__layoutRestore;};callbacks.set=function(id,callback){if(captured.length<2)captured.push(callback);return original.call(this,id,callback);};window.__layoutFeed=text=>{if(captured.length!==2)throw new Error('Missing output channel');callbacks.set=original;captured[1]({index:index++,message:new TextEncoder().encode(text).buffer});};document.querySelector('form button[type=submit]').click();})()");
         waitFor(webView, "document.querySelector('.terminal-keyboard') && document.querySelector('.xterm-helper-textarea')");
         try {
             js(webView, "window.__layoutFeed(Array.from({length:300},(_,i)=>'scroll-test-'+String(i).padStart(4,'0')+'\\r\\n').join(''));document.querySelector('.xterm-helper-textarea').focus()");
@@ -154,14 +153,16 @@ public class TerminalLayoutInstrumentedTest {
                     int bottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
                     int[] location = new int[2];
                     webView.getLocationOnScreen(location);
-                    boolean fits = bottom > 0 && location[1] + webView.getHeight() <= activity.getWindow().getDecorView().getHeight() - bottom + 2;
+                    boolean fits = bottom > 120 * activity.getResources().getDisplayMetrics().density && location[1] + webView.getHeight() <= activity.getWindow().getDecorView().getHeight() - bottom + 2;
                     settled[1] = fits && settled[0] == webView.getHeight() ? settled[1] + 1 : 0;
                     settled[0] = webView.getHeight();
-                    ready.set(settled[1] >= 4);
+                    ready.set(settled[1] >= 6);
                 });
                 SystemClock.sleep(50);
             }
             assertTrue("Keyboard layout did not settle inside the visible screen", ready.get());
+            // Native bounds can settle before Chromium reports its new viewport.
+            waitFor(webView, "Math.abs(innerHeight*devicePixelRatio-"+settled[0]+")<3");
             waitFor(webView, "Math.abs(document.querySelector('.terminal-keyboard').getBoundingClientRect().bottom-(window.visualViewport?.height??innerHeight))<2");
             JSONObject before = geometry(webView);
             int[] bounds = new int[6];
@@ -183,7 +184,7 @@ public class TerminalLayoutInstrumentedTest {
             JSONObject after = geometry(webView);
             System.out.println("Terminal layout geometry before=" + before + " after=" + after);
             System.out.println("Terminal layout touch=" + js(webView, "JSON.stringify({touch:window.__layoutTouch,errors:window.__layoutErrors})"));
-            assertEquals("Toolbar moved while scrolling", before.getDouble("bottom"), after.getDouble("bottom"), 2);
+            assertEquals("Toolbar moved while scrolling before="+before+" after="+after, before.getDouble("bottom"), after.getDouble("bottom"), 2);
             assertTrue("Touch swipes did not scroll the actual terminal history", after.getInt("topLine") < before.getInt("topLine") - 5);
             // Reverse immediately: finger up must reveal later lines below.
             for (int i = 0; i < 3; i++) {

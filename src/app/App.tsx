@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { recoverSessions } from "@/features/terminal/services/terminalRegistry";
+import { Transfers } from "@/features/transfers/Transfers";
+import { useEffect, useState } from "react";
 import { Server, TerminalSquare } from "lucide-react";
 import { ConnectionsScreen } from "@/features/hosts/components/ConnectionsScreen";
 import { TerminalScreen } from "@/features/terminal/components/TerminalScreen";
@@ -13,8 +16,16 @@ export function App() {
   const count = useSessions((s) => s.sessions.length);
   const inTerminal = tab === "sessions" && count > 0;
 
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const restore = () => { if (!document.hidden) void recoverSessions().then(count => { if (!disposed && count > 0) setTab("sessions"); }).catch(() => {}); };
+    restore(); document.addEventListener("visibilitychange", restore);
+    return () => { disposed = true; document.removeEventListener("visibilitychange", restore); };
+  }, []);
   return (
     <div className="flex h-full flex-col">
+      <Transfers />
       <main className={`min-h-0 flex-1 ${inTerminal ? "overflow-hidden" : "overflow-y-auto overscroll-contain"}`}>
         {tab === "connect" ? (
           <ConnectionsScreen onConnected={() => setTab("sessions")} />

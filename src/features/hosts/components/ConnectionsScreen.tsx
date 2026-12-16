@@ -1,5 +1,7 @@
+import { CredentialsDialog } from "./CredentialsDialog";
+import { selectTransfer } from "@/features/transfers/Transfers";
 import { useEffect, useState } from "react";
-import { FolderKey, KeyRound, LockKeyhole, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { FolderKey, KeyRound, LockKeyhole, Plus, RefreshCw, Trash2, TerminalSquare, Upload } from "lucide-react";
 import { errorMessage, savedConnections, type AuthMethod, type SavedConnection } from "@/lib/tauri";
 import { isLive, useSessions } from "@/features/sessions/store";
 import { openSession } from "@/features/terminal/services/terminalRegistry";
@@ -50,6 +52,7 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
         <h1 className="flex items-center gap-2 text-sm font-semibold"><FolderKey size={18} className="text-accent" /> User sessions</h1>
         <button className="flex min-h-9 items-center gap-1 rounded-md px-2 text-xs text-accent active:bg-surface" onClick={() => setShowForm(true)}><Plus size={15} /> New</button>
       </header>
+      <button className="mx-4 my-2 flex min-h-11 items-center gap-2 rounded-lg border border-border px-3 text-xs text-accent" onClick={() => { void openSession({ local: true, title: "Local terminal" }).then(onConnected).catch(e => setError(errorMessage(e))); }}><TerminalSquare size={16} /> Local terminal</button>
       {loading && <p className="px-4 py-3 text-xs text-fg-muted" role="status">Loading saved sessions…</p>}
       {error && <div className="mx-4 my-2 rounded-lg border border-danger/40 p-3 text-xs"><p role="alert" className="text-danger">{error}</p><button className="mt-2 flex min-h-8 items-center gap-1 text-fg-muted" onClick={() => void refresh()}><RefreshCw size={13} /> Retry</button></div>}
       {!loading && connections.length > 0 && (
@@ -65,6 +68,7 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
                     {connected && <span className="h-2 w-2 shrink-0 rounded-full bg-success" aria-label="Active session" />}
                     {connection.hasCredentials && <LockKeyhole size={13} className="shrink-0 text-fg-muted" aria-label="Credentials saved securely" />}
                   </button>
+                  <button disabled={busy !== null} onClick={() => selectTransfer(connection)} className="flex min-w-10 items-center justify-center text-accent" aria-label={`Upload to ${connection.name}`}><Upload size={15} /></button>
                   <button disabled={busy !== null} onClick={() => setDeleteId(deleteId === connection.id ? null : connection.id)} className="flex min-w-10 items-center justify-center text-fg-muted active:text-danger" aria-label={`Delete ${connection.name}`}><Trash2 size={15} /></button>
                 </div>
                 {deleteId === connection.id && <div className="border-t border-border p-3 text-xs"><p>Delete “{connection.name}” and its saved credentials?</p><div className="mt-2 flex gap-2"><button disabled={busy !== null} className="min-h-9 rounded-md bg-danger px-3 font-semibold text-white" onClick={() => void remove(connection.id)}>Delete</button><button disabled={busy !== null} className="min-h-9 px-3 text-fg-muted" onClick={() => setDeleteId(null)}>Cancel</button></div></div>}
@@ -78,31 +82,6 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
         <QuickConnect onConnected={onConnected} onSaved={(saved) => { setConnections((items) => [saved, ...items]); setShowForm(false); }} onCancel={connections.length > 0 ? () => setShowForm(false) : undefined} />
       )}
       {prompt && <CredentialsDialog key={prompt.id} saved={prompt} onCancel={() => setPrompt(null)} onConnect={(auth) => void connect(prompt, auth)} />}
-    </div>
-  );
-}
-
-function CredentialsDialog({ saved, onConnect, onCancel }: { saved: SavedConnection; onConnect: (auth: AuthMethod) => void; onCancel: () => void }) {
-  const [password, setPassword] = useState("");
-  const [privateKey, setPrivateKey] = useState("");
-  const [passphrase, setPassphrase] = useState("");
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/70 p-4" role="dialog" aria-modal="true" aria-labelledby="saved-login-title">
-      <form autoComplete="off" className="flex w-full max-w-sm flex-col gap-3 rounded-xl border border-border bg-surface-2 p-4 text-xs" onSubmit={(e) => {
-        e.preventDefault();
-        const auth: AuthMethod = saved.authType === "password" ? { type: "password", password } : { type: "privateKey", privateKey, passphrase: passphrase || null };
-        setPassword(""); setPrivateKey(""); setPassphrase("");
-        onConnect(auth);
-      }}>
-        <h2 id="saved-login-title" className="truncate text-sm font-semibold">Connect to {saved.name}</h2>
-        <p className="text-fg-muted">Credentials were not saved for this session.</p>
-        {saved.authType === "password" ? <label className="flex flex-col gap-1">Password<input autoFocus className="input" type="password" autoComplete="off" value={password} onChange={(e) => setPassword(e.target.value)} /></label> : <>
-          <label className="flex flex-col gap-1">Private key<textarea autoFocus required className="input h-28 font-mono text-xs" autoCapitalize="off" autoCorrect="off" spellCheck={false} value={privateKey} onChange={(e) => setPrivateKey(e.target.value)} /></label>
-          <label className="flex flex-col gap-1">Passphrase<input className="input" type="password" autoComplete="off" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} /></label>
-        </>}
-        <button type="submit" className="btn-primary">Connect</button>
-        <button type="button" className="btn-secondary" onClick={onCancel}>Cancel</button>
-      </form>
     </div>
   );
 }

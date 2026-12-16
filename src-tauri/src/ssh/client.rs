@@ -58,7 +58,7 @@ impl std::fmt::Debug for AuthMethod {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
     pub host: String,

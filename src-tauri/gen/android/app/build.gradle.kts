@@ -15,6 +15,7 @@ val tauriProperties = Properties().apply {
 }
 
 android {
+    useLibrary("android.test.mock", false)
     compileSdk = 37
     namespace = "com.pocketxterm.app"
     sourceSets.getByName("main").java.srcDir("../../../android")

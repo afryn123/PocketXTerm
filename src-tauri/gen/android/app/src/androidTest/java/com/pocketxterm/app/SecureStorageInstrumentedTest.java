@@ -39,9 +39,13 @@ public class SecureStorageInstrumentedTest {
 
     private Activity storageActivity() {
         AtomicReference<Activity> reference = new AtomicReference<>();
-        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> reference.set(new Activity() {
-            @Override public File getNoBackupFilesDir() { return context.getNoBackupFilesDir(); }
-        }));
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() -> reference.set(new AppPluginActivity(context)));
+        return reference.get();
+    }
+
+    private SecureStoragePlugin storagePlugin() {
+        AtomicReference<SecureStoragePlugin> reference=new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(()->reference.set(new SecureStoragePlugin(new AppPluginActivity(context))));
         return reference.get();
     }
 
@@ -77,7 +81,7 @@ public class SecureStorageInstrumentedTest {
     }
 
     @Test public void keystoreRejectsTamperingAndWebViewAccess() throws Exception {
-        SecureStoragePlugin plugin = new SecureStoragePlugin(storageActivity());
+        SecureStoragePlugin plugin = storagePlugin();
         try {
             String id = "credential:instrumented-" + UUID.randomUUID();
             String secret = "dummy-device-credential-7cfe8f";
@@ -98,7 +102,7 @@ public class SecureStorageInstrumentedTest {
     }
 
     @Test public void databaseDirectoryIsPrivateAndBackupsAreDisabled() throws Exception {
-        SecureStoragePlugin plugin = new SecureStoragePlugin(storageActivity());
+        SecureStoragePlugin plugin = storagePlugin();
         try {
             File directory = new File(nativeCall(plugin, "storageDirectory", new JSONObject(), false, true).getString("path"));
             assertEquals(context.getNoBackupFilesDir().getCanonicalFile(), directory.getParentFile().getCanonicalFile());

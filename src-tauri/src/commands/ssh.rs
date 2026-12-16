@@ -8,7 +8,7 @@ use crate::ssh::terminal::SessionInput;
 use crate::state::AppState;
 
 /// Largest single write accepted from the UI (a big paste).
-const MAX_WRITE: usize = 256 * 1024;
+const MAX_WRITE: usize = 64 * 1024;
 
 #[tauri::command]
 pub fn ssh_connect(
@@ -26,6 +26,7 @@ pub(crate) fn open_session(
     events: Channel<SessionEvent>,
     output: Channel<InvokeResponseBody>,
 ) -> AppResult<String> {
+    crate::background::work_started()?;
     tracing::info!(port = params.port, "ssh_connect");
     let sink = EventSink::new(move |e| {
         let _ = events.send(e);
@@ -34,8 +35,29 @@ pub(crate) fn open_session(
         .sessions
         .open(params, state.known_hosts.clone(), sink, move |bytes| {
             // Raw bytes arrive in JS as an ArrayBuffer: no base64/JSON overhead.
-            let _ = output.send(InvokeResponseBody::Raw(bytes));
+            output.send(InvokeResponseBody::Raw(bytes)).is_ok()
         })
+}
+
+#[tauri::command]
+pub fn session_list(state: State<'_, AppState>) -> Vec<crate::sessions::SessionSummary> {
+    state.sessions.summaries()
+}
+
+#[tauri::command]
+pub fn session_attach(
+    state: State<'_, AppState>,
+    session_id: String,
+    events: Channel<SessionEvent>,
+    output: Channel<InvokeResponseBody>,
+) -> AppResult<()> {
+    state.sessions.attach(
+        &session_id,
+        EventSink::new(move |e| {
+            let _ = events.send(e);
+        }),
+        move |bytes| output.send(InvokeResponseBody::Raw(bytes)).is_ok(),
+    )
 }
 
 #[tauri::command]

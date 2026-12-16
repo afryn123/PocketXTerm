@@ -31,6 +31,16 @@ pub async fn saved_save(
 
 #[tauri::command]
 pub async fn saved_delete(store: State<'_, Arc<SavedStore>>, id: String) -> AppResult<()> {
+    if crate::transfers::summaries().iter().any(|job| {
+        job.profile_id == id
+            && (job.partial.is_some()
+                || matches!(
+                    job.state.as_str(),
+                    "queued" | "connecting" | "transferring" | "cancelling"
+                ))
+    }) {
+        return Err(AppError::InvalidInput("finish transfers and clean temporary remote files before deleting this saved connection".into()));
+    }
     let store = Arc::clone(&store);
     tauri::async_runtime::spawn_blocking(move || store.delete(&id))
         .await

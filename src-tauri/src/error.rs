@@ -21,6 +21,8 @@ pub enum AppError {
     SessionClosed,
     #[error("input queue is full; the connection is not keeping up")]
     Backpressure,
+    #[error("transfer cancelled")]
+    Cancelled,
     #[error("saved connection not found")]
     SavedConnectionNotFound,
     #[error("enter credentials to connect to this saved session")]
@@ -43,6 +45,7 @@ impl AppError {
             AppError::PrivateKey(_) => "privateKey",
             AppError::SessionClosed => "sessionClosed",
             AppError::Backpressure => "backpressure",
+            AppError::Cancelled => "cancelled",
             AppError::SavedConnectionNotFound => "savedConnectionNotFound",
             AppError::CredentialsRequired => "credentialsRequired",
             AppError::Storage => "storage",

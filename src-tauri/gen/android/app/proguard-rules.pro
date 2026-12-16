@@ -22,3 +22,7 @@
 
 # The Rust bridge loads this class by its fully qualified name.
 -keep class com.pocketxterm.app.SecureStoragePlugin { *; }
+-keep class com.pocketxterm.app.BackgroundPlugin { *; }
+-keep class com.pocketxterm.app.FileSourcePlugin { *; }
+-keep class com.pocketxterm.app.LocalShellPlugin { *; }
+-keep class com.pocketxterm.app.NativeBridge { *; }

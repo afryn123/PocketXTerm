@@ -106,7 +106,7 @@ function StatusText({ session }: { session: SessionInfo }) {
     failed: "Failed",
     closed: "Closed",
   };
-  const who = `${session.username}@${session.host}${session.port === 22 ? "" : `:${session.port}`}`;
+  const who = session.kind === "local" ? "On this device" : `${session.username}@${session.host}${session.port === 22 ? "" : `:${session.port}`}`;
   const extra = connected ? ` · ${formatDuration(now - (session.connectedAt ?? now))}` : session.message ? ` · ${session.message}` : "";
   return (
     <>

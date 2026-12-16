@@ -83,6 +83,12 @@ export function errorMessage(e: unknown): string {
 }
 
 export const ssh = {
+  list: () => invoke<{ id: string; host: string; port: number; username: string }[]>("session_list"),
+  attach(sessionId: string, onEvent: (e: SessionEvent) => void, onOutput: (data: ArrayBuffer) => void): Promise<void> {
+    const events = new Channel<SessionEvent>(); events.onmessage = onEvent;
+    const output = new Channel<ArrayBuffer>(); output.onmessage = onOutput;
+    return invoke("session_attach", { sessionId, events, output });
+  },
   connectSaved(id: string, cols: number, rows: number, auth: AuthMethod | undefined, onEvent: (e: SessionEvent) => void, onOutput: (data: ArrayBuffer) => void): Promise<string> {
     const events = new Channel<SessionEvent>();
     events.onmessage = onEvent;

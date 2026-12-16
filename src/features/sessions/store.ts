@@ -6,6 +6,7 @@ export type HostKeyPrompt =
   | { kind: "mismatch"; host: string; port: number; expected: HostKeyInfo; presented: HostKeyInfo };
 
 export interface SessionInfo {
+  kind?: "ssh" | "local";
   /** Local key, known before the backend returns its session id. */
   key: string;
   /** Backend session id; null until `ssh_connect` resolves. */

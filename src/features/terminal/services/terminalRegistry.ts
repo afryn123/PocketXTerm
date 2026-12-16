@@ -12,6 +12,7 @@ import { errorMessage, ssh, type AuthMethod, type ConnectParams, type SavedConne
 import { getSession, useSessions } from "@/features/sessions/store";
 import { applyModifiers, type Modifiers, NO_MODIFIERS } from "../keys";
 import { darkTerminalTheme } from "../theme";
+import { localShell, decodeLocalOutput } from "./localShell";
 
 interface Entry {
   term: Terminal;
@@ -24,6 +25,8 @@ interface Entry {
   pendingAck: number;
   ackTimer: number | null;
   resizeTimer: number | null;
+  reader: number | null;
+  generation: number;
 }
 
 const entries = new Map<string, Entry>();
@@ -50,7 +53,9 @@ function onOutput(key: string, data: ArrayBuffer) {
   const e = entries.get(key);
   if (!e) return;
   const bytes = new Uint8Array(data);
+  const generation = e.generation;
   e.term.write(bytes, () => {
+    if (entries.get(key) !== e || e.generation !== generation) return;
     e.pendingAck += bytes.length;
     if (e.pendingAck >= ACK_THRESHOLD) flushAck(key, e);
     else if (e.ackTimer === null) e.ackTimer = window.setTimeout(() => flushAck(key, e), 16);
@@ -66,7 +71,13 @@ export function sendToSession(key: string, data: string) {
   if (!e || !id || data.length === 0) return;
   const bytes = encoder.encode(data);
   e.writeChain = e.writeChain
-    .then(() => ssh.write(id, bytes))
+    .then(async () => {
+      for (let offset = 0; offset < bytes.length; offset += 64 * 1024) {
+        const chunk = bytes.subarray(offset, offset + 64 * 1024);
+        if (getSession(key)?.kind === "local") await localShell.write(id, chunk);
+        else await ssh.write(id, chunk);
+      }
+    })
     .catch((err: unknown) => {
       e.term.write(`\r\n\x1b[31m[PocketXterm] input not delivered: ${sanitize(errorMessage(err))}\x1b[0m\r\n`);
     });
@@ -123,11 +134,23 @@ export type OpenOptions = {
 } & (
   | { params: Omit<ConnectParams, "cols" | "rows">; saved?: never; auth?: never }
   | { saved: SavedConnection; auth?: AuthMethod; params?: never }
+  | { local: true }
+  | { resume: { id: string; host: string; port: number; username: string; kind?: "local" | "ssh" } }
 );
 
 export async function openSession(options: OpenOptions): Promise<string> {
+  // Keep closed terminals bounded as well as the native active-session limit.
+  if (entries.size >= 16) {
+    const old = useSessions.getState().sessions.find(s => s.state === "closed" || s.state === "failed");
+    if (old) await disposeSession(old.key);
+    if (entries.size >= 16) throw new Error("Close a terminal tab before opening another (maximum 16)");
+  }
   const { title, fontSize = 10 } = options;
-  const target = options.saved ?? options.params;
+  const saved = "saved" in options ? options.saved : undefined;
+  const params = "params" in options ? options.params : undefined;
+  const resume = "resume" in options ? options.resume : undefined;
+  const local = ("local" in options && options.local) || resume?.kind === "local";
+  const target = saved ?? params ?? resume ?? { host: "This device", port: 0, username: "local" };
   const key = crypto.randomUUID();
   const term = new Terminal({
     fontFamily: '"JetBrains Mono", "Fira Code", "Roboto Mono", "Droid Sans Mono", monospace',
@@ -154,6 +177,8 @@ export async function openSession(options: OpenOptions): Promise<string> {
     pendingAck: 0,
     ackTimer: null,
     resizeTimer: null,
+    reader: null,
+    generation: 0,
   };
   entries.set(key, entry);
 
@@ -171,14 +196,14 @@ export async function openSession(options: OpenOptions): Promise<string> {
     const id = backendId(key);
     if (!id) return;
     const bytes = Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff);
-    entry.writeChain = entry.writeChain.then(() => ssh.write(id, bytes)).catch(() => undefined);
+    entry.writeChain = entry.writeChain.then(() => local ? localShell.write(id, bytes).then(() => {}) : ssh.write(id, bytes)).catch(() => undefined);
   });
   term.onResize(({ cols, rows }) => {
     if (entry.resizeTimer !== null) window.clearTimeout(entry.resizeTimer);
     entry.resizeTimer = window.setTimeout(() => {
       entry.resizeTimer = null;
       const id = backendId(key);
-      if (id) void ssh.resize(id, cols, rows).catch(() => undefined);
+      if (id) void (local ? localShell.resize(id, cols, rows) : ssh.resize(id, cols, rows)).catch(() => undefined);
     }, 60);
   });
 
@@ -186,7 +211,8 @@ export async function openSession(options: OpenOptions): Promise<string> {
     key,
     sessionId: null,
     title,
-    savedConnectionId: options.saved?.id,
+    savedConnectionId: saved?.id,
+    kind: local ? "local" : "ssh",
     host: target.host,
     port: target.port,
     username: target.username,
@@ -198,12 +224,20 @@ export async function openSession(options: OpenOptions): Promise<string> {
   });
 
   try {
-    const onEvent = (ev: SessionEvent) => handleEvent(key, ev);
-    const onData = (data: ArrayBuffer) => onOutput(key, data);
-    const sessionId = options.saved
-      ? await ssh.connectSaved(options.saved.id, term.cols, term.rows, options.auth, onEvent, onData)
-      : await ssh.connect({ ...options.params, cols: term.cols, rows: term.rows }, onEvent, onData);
+    if (local) {
+      const id = resume?.id ?? (await localShell.open(term.cols, term.rows)).id;
+      useSessions.getState().update(key, { sessionId: id, state: "connected", connectedAt: Date.now() });
+      startLocalReader(key, id);
+      return key;
+    }
+    const generation = entry.generation;
+    const onEvent = (ev: SessionEvent) => { if (entries.get(key) === entry && entry.generation === generation) handleEvent(key, ev); };
+    const onData = (data: ArrayBuffer) => { if (entries.get(key) === entry && entry.generation === generation) onOutput(key, data); };
+    const sessionId = resume?.id ?? (saved
+      ? await ssh.connectSaved(saved.id, term.cols, term.rows, "auth" in options ? options.auth : undefined, onEvent, onData)
+      : await ssh.connect({ ...params!, cols: term.cols, rows: term.rows }, onEvent, onData));
     useSessions.getState().update(key, { sessionId });
+    if (resume) await ssh.attach(sessionId, onEvent, onData);
     // The view may have been fitted before the id existed.
     void ssh.resize(sessionId, term.cols, term.rows).catch(() => undefined);
   } catch (err) {
@@ -215,7 +249,10 @@ export async function openSession(options: OpenOptions): Promise<string> {
 
 export async function closeSession(key: string) {
   const id = backendId(key);
-  if (id) await ssh.disconnect(id).catch(() => undefined);
+  if (id) {
+    if (getSession(key)?.kind === "local") { await localShell.close(id).catch(() => undefined); }
+    else await ssh.disconnect(id).catch(() => undefined);
+  }
 }
 
 /** Disconnects (if needed) and frees the terminal. */
@@ -225,8 +262,63 @@ export async function disposeSession(key: string) {
   if (e) {
     if (e.ackTimer !== null) window.clearTimeout(e.ackTimer);
     if (e.resizeTimer !== null) window.clearTimeout(e.resizeTimer);
+    if (e.reader !== null) window.clearTimeout(e.reader);
+    e.generation++;
     e.term.dispose();
     entries.delete(key);
   }
   useSessions.getState().remove(key);
+}
+
+function startLocalReader(key: string, id: string) {
+  const entry = entries.get(key); if (!entry) return;
+  const generation = ++entry.generation;
+  if (entry.reader !== null) clearTimeout(entry.reader);
+  let cursor = 0;
+  const poll = async () => {
+    if (entries.get(key) !== entry || entry.generation !== generation) return;
+    if (document.hidden) { entry.reader = window.setTimeout(() => void poll(), 250); return; }
+    try {
+      const result = await localShell.read(id, cursor);
+      if (entries.get(key) !== entry || entry.generation !== generation) return;
+      cursor = result.cursor;
+      if (result.gap) entry.term.write("\r\n[Earlier output was truncated]\r\n");
+      if (result.data) entry.term.write(decodeLocalOutput(result.data));
+      if (result.eof) { useSessions.getState().update(key, { state: "closed" }); void localShell.list().catch(() => {}); return; }
+    } catch (error) {
+      if (entry.generation !== generation || entries.get(key) !== entry) return;
+      useSessions.getState().update(key, { state: "failed", message: errorMessage(error) });
+      return;
+    }
+    entry.reader = window.setTimeout(() => void poll(), 50);
+  };
+  void poll();
+}
+
+let recovering: Promise<number> | null = null;
+export function recoverSessions(): Promise<number> {
+  if (recovering) return recovering;
+  recovering = (async () => {
+    const remote = await ssh.list();
+    const local = await localShell.list().then((r) => r.sessions.filter((s) => s.running).map((s) => ({ ...s, host: "This device", port: 0, username: "local", kind: "local" as const }))).catch(() => []);
+    const live = [...remote, ...local];
+    for (const session of live) {
+      const existing = useSessions.getState().sessions.find((s) => s.sessionId === session.id);
+      if (!existing) {
+        await openSession({ title: "kind" in session ? "Local terminal" : session.host, resume: session });
+      } else {
+        const entry = entries.get(existing.key); if (!entry) continue;
+        entry.term.reset(); entry.pendingAck = 0;
+        if (existing.kind === "local") startLocalReader(existing.key, session.id);
+        else {
+          const generation = ++entry.generation;
+          await ssh.attach(session.id,
+            (event) => { if (entry.generation === generation) handleEvent(existing.key, event); },
+            (data) => { if (entry.generation === generation) onOutput(existing.key, data); });
+        }
+      }
+    }
+    return live.length;
+  })().finally(() => { recovering = null; });
+  return recovering;
 }

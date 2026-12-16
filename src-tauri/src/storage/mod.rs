@@ -117,15 +117,75 @@ impl SavedStore {
             CREATE TABLE IF NOT EXISTS trusted_hosts (
                 id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS transfer_jobs (
+                id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at INTEGER NOT NULL,
+                needs_cleanup INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0
+            );
             PRAGMA user_version = 1;",
         )
         .map_err(|_| AppError::Storage)?;
+        for column in ["needs_cleanup", "finished"] {
+            let exists: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('transfer_jobs') WHERE name = ?1",
+                    [column],
+                    |row| row.get(0),
+                )
+                .map_err(|_| AppError::Storage)?;
+            if exists == 0 {
+                db.execute(
+                    &format!(
+                        "ALTER TABLE transfer_jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                    ),
+                    [],
+                )
+                .map_err(|_| AppError::Storage)?;
+            }
+        }
         Ok(db)
     }
 
     fn encode<T: Serialize>(&self, context: &str, data: &T) -> AppResult<Vec<u8>> {
         let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|_| AppError::Storage)?);
         self.protector.seal(context, &plain)
+    }
+
+    pub fn save_transfer<T: Serialize>(
+        &self,
+        id: &str,
+        value: &T,
+        needs_cleanup: bool,
+        finished: bool,
+    ) -> AppResult<()> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        let payload = self.encode(&format!("transfer:{id}"), value)?;
+        let db = self.database()?;
+        db.execute("INSERT INTO transfer_jobs (id,payload,updated_at,needs_cleanup,finished) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at, needs_cleanup=excluded.needs_cleanup, finished=excluded.finished", params![id, payload, now(), needs_cleanup, finished]).map_err(|_| AppError::Storage)?;
+        db.execute("DELETE FROM transfer_jobs WHERE finished = 1 AND needs_cleanup = 0 AND id NOT IN (SELECT id FROM transfer_jobs ORDER BY updated_at DESC LIMIT 50)", []).map_err(|_| AppError::Storage)?;
+        Ok(())
+    }
+    pub fn delete_transfer(&self, id: &str) -> AppResult<()> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        self.database()?
+            .execute("DELETE FROM transfer_jobs WHERE id = ?1", [id])
+            .map_err(|_| AppError::Storage)?;
+        Ok(())
+    }
+
+    pub fn load_transfers<T: serde::de::DeserializeOwned>(&self) -> AppResult<Vec<T>> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        let db = self.database()?;
+        let mut statement = db.prepare("SELECT id,payload FROM transfer_jobs ORDER BY needs_cleanup DESC, finished ASC, updated_at DESC LIMIT 50").map_err(|_| AppError::Storage)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|_| AppError::Storage)?;
+        rows.map(|row| {
+            let (id, payload) = row.map_err(|_| AppError::Storage)?;
+            self.decode(&format!("transfer:{id}"), &payload)
+        })
+        .collect()
     }
 
     fn decode<T: serde::de::DeserializeOwned>(&self, context: &str, data: &[u8]) -> AppResult<T> {
