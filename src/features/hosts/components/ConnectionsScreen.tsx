@@ -82,9 +82,9 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
           })}
         </ul>
       )}
-      {!loading && connections.length === 0 && !error && <p className="px-4 py-2 text-xs text-fg-muted">Save a session below to reconnect from this list.</p>}
-      {(showForm || (!loading && connections.length === 0)) && (
-        <QuickConnect onConnected={onConnected} onSaved={(saved) => { setConnections((items) => [saved, ...items]); setShowForm(false); }} onCancel={connections.length > 0 ? () => setShowForm(false) : undefined} />
+      {!loading && connections.length === 0 && !error && <p className="px-4 py-2 text-xs text-fg-muted">Tap New to add your first saved session.</p>}
+      {showForm && (
+        <QuickConnect onConnected={() => { setShowForm(false); onConnected(); }} onSaved={(saved) => { setConnections((items) => [saved, ...items]); setShowForm(false); }} onCancel={() => setShowForm(false)} />
       )}
       {editing && (
         <EditConnectionDialog
