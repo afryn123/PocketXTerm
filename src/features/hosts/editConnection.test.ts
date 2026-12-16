@@ -24,6 +24,8 @@ describe("canKeepCredentials", () => {
   it("refuses when the target or auth type changes", () => {
     expect(canKeepCredentials(saved, { ...same, host: "other.example" })).toBe(false);
     expect(canKeepCredentials(saved, { ...same, port: 2222 })).toBe(false);
+    expect(canKeepCredentials(saved, { ...same, transport: "cloudflareAccess" })).toBe(false);
+    expect(canKeepCredentials(saved, { ...same, transport: "warp" })).toBe(false);
     expect(canKeepCredentials(saved, { ...same, username: "root" })).toBe(false);
     expect(canKeepCredentials(saved, { ...same, authType: "privateKey" })).toBe(false);
   });

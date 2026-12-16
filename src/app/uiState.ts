@@ -1,3 +1,4 @@
+import type { TransportMode } from "@/lib/tauri";
 /**
  * UI state that must survive the WebView being hidden or reloaded while the
  * app is in the background. Uses sessionStorage: kept in memory for the life
@@ -9,6 +10,7 @@
 export type Tab = "connect" | "sessions";
 
 export interface ConnectDraft {
+  transport?: TransportMode;
   host: string;
   port: string;
   username: string;
@@ -59,6 +61,7 @@ export function loadDraft(): ConnectDraft | null {
       return null;
     }
     return {
+      transport: d.transport === "warp" || d.transport === "cloudflareAccess" ? d.transport : "direct",
       host: d.host,
       port: d.port,
       username: d.username,
@@ -74,13 +77,14 @@ export function loadDraft(): ConnectDraft | null {
 
 /** True when the draft holds something the user typed. */
 export function isDraftDirty(d: ConnectDraft | null): boolean {
-  return !!d && (d.host.trim() !== "" || d.username.trim() !== "" || d.name.trim() !== "" || (d.port.trim() !== "" && d.port.trim() !== "22"));
+  return !!d && ((d.transport !== undefined && d.transport !== "direct") || d.host.trim() !== "" || d.username.trim() !== "" || d.name.trim() !== "" || (d.port.trim() !== "" && d.port.trim() !== "22"));
 }
 
 export function saveDraft(d: ConnectDraft) {
   // Copy only the allowed fields so nothing else (e.g. a password passed by
   // mistake) can ever be written.
   const safe: ConnectDraft = {
+    transport: d.transport === "warp" || d.transport === "cloudflareAccess" ? d.transport : "direct",
     host: d.host,
     port: d.port,
     username: d.username,

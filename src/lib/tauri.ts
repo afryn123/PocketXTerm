@@ -30,7 +30,10 @@ export type AuthMethod =
   | { type: "password"; password: string }
   | { type: "privateKey"; privateKey: string; passphrase: string | null };
 
+export type TransportMode = "direct" | "warp" | "cloudflareAccess";
+
 export interface ConnectParams {
+  transport?: TransportMode;
   host: string;
   port: number;
   username: string;
@@ -49,6 +52,7 @@ export interface AppErrorPayload {
 
 /** Metadata only. Stored credentials are never returned to JavaScript. */
 export interface SavedConnection {
+  transport?: TransportMode;
   id: string;
   name: string;
   host: string;
@@ -61,6 +65,7 @@ export interface SavedConnection {
 }
 
 export interface SaveConnectionRequest {
+  transport?: TransportMode;
   name: string;
   host: string;
   port: number;
@@ -76,6 +81,7 @@ export type CredentialChange =
   | { action: "forget" };
 
 export interface UpdateConnectionRequest {
+  transport?: TransportMode;
   id: string;
   name: string;
   host: string;

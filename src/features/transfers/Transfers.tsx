@@ -17,6 +17,9 @@ export function Transfers() {
   const { jobs, selected, expanded } = useTransfers();
   const [error, setError] = useState<string | null>(null);
   const [cleanup, setCleanup] = useState<{ id: string; profile: SavedConnection } | null>(null);
+  const login = async (job: Transfer) => {
+    try { const profile = (await savedConnections.list()).find(p => p.id === job.profileId); if (!profile) throw new Error("Saved connection unavailable"); await invoke("cloudflare_login", { host: profile.host, remember: false }); } catch(e) { setError(errorMessage(e)); }
+  };
   const clean = async (job: Transfer) => {
     try {
       const profile = (await savedConnections.list()).find(p => p.id === job.profileId);
@@ -29,7 +32,7 @@ export function Transfers() {
     if (!isTauri()) return;
     let disposed = false; let timer = 0;
     const poll = async () => {
-      if (!document.hidden) try { const jobs = await invoke<Transfer[]>("transfer_list"); if (!disposed) { useTransfers.setState({ jobs }); setError(null); } }
+      if (!document.hidden) try { const jobs = await invoke<Transfer[]>("transfer_list"); if (!disposed) { useTransfers.setState({ jobs }); } }
       catch (error) { if (!disposed) setError(errorMessage(error)); }
       if (!disposed) timer = window.setTimeout(() => void poll(), 500);
     };
@@ -44,6 +47,7 @@ export function Transfers() {
         <div className="flex items-center gap-2"><span className="min-w-0 flex-1 truncate font-medium">{job.name}</span><span className="text-fg-muted">{job.state}</span>{active(job) && <button className="min-h-9 px-2 text-danger disabled:opacity-40" disabled={job.state === "cancelling"} onClick={() => void invoke("transfer_cancel", { id: job.id }).catch(e => setError(errorMessage(e)))}>Cancel</button>}</div>
         <progress className="block h-1.5 w-full accent-accent" aria-label={`${job.name} progress`} max={job.totalBytes || 1} value={job.state === "completed" ? job.totalBytes || 1 : job.totalBytes ? Math.min(job.bytesSent, job.totalBytes) : undefined} />
         <p className="mt-1 text-[10px] text-fg-muted">{size(job.bytesSent)}{job.totalBytes !== null ? ` / ${size(job.totalBytes)}` : " · total not yet known"} · {job.filesDone} files{job.bytesPerSecond ? ` · ${size(job.bytesPerSecond)}/s` : ""}</p>
+        {job.state === "needsLogin" && <button className="min-h-9 text-accent" onClick={() => void login(job)}>Sign in to Cloudflare</button>}
         {job.message && <p className="mt-1 text-[11px] text-fg-muted">{job.message}</p>}{job.partial && !active(job) && <p className="mt-1 break-all text-[11px] text-warning">Temporary remote file pending cleanup: {job.partial}</p>}
         {!active(job) && job.finalized && <button className="mt-1 min-h-8 text-accent" onClick={() => { if (job.partial) void clean(job); else void invoke("transfer_forget", { id: job.id }).catch(e => setError(errorMessage(e))); }}>{job.partial ? "Clean temporary file" : "Dismiss"}</button>}
       </div>)}</div>}

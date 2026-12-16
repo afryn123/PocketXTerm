@@ -1,3 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
+import { TransportField } from "./TransportField";
+import type { TransportMode } from "@/lib/tauri";
 import { useState } from "react";
 import { Pencil } from "lucide-react";
 import { errorMessage, savedConnections, type AuthMethod, type CredentialChange, type SavedConnection } from "@/lib/tauri";
@@ -11,6 +14,7 @@ type Mode = "keep" | "replace" | "forget";
  * they can be kept (same server only), replaced, or forgotten.
  */
 export function EditConnectionDialog({ saved, onSaved, onCancel }: { saved: SavedConnection; onSaved: (updated: SavedConnection) => void; onCancel: () => void }) {
+  const [transport, setTransport] = useState<TransportMode>(saved.transport ?? "direct");
   const [name, setName] = useState(saved.name);
   const [host, setHost] = useState(saved.host);
   const [port, setPort] = useState(String(saved.port));
@@ -24,7 +28,7 @@ export function EditConnectionDialog({ saved, onSaved, onCancel }: { saved: Save
   const [busy, setBusy] = useState(false);
 
   const portNum = Number(port);
-  const keepAllowed = canKeepCredentials(saved, { host, port: portNum, username, authType });
+  const keepAllowed = canKeepCredentials(saved, { host, port: portNum, username, authType, transport });
   // Changing the server or auth type silently turns "keep" into "enter new".
   const effectiveMode: Mode = mode === "keep" && !keepAllowed ? "replace" : mode;
 
@@ -48,7 +52,7 @@ export function EditConnectionDialog({ saved, onSaved, onCancel }: { saved: Save
     setError(null);
     setBusy(true);
     try {
-      const updated = await savedConnections.update({ id: saved.id, name: name.trim(), host: host.trim(), port: portNum, username: username.trim(), authType, credentials });
+      const updated = await savedConnections.update({ id: saved.id, name: name.trim(), host: host.trim(), port: portNum, username: username.trim(), authType, credentials, transport });
       clearSecrets();
       onSaved(updated);
     } catch (err) {
@@ -67,8 +71,10 @@ export function EditConnectionDialog({ saved, onSaved, onCancel }: { saved: Save
           <Field label="Session name"><input className="input" value={name} maxLength={80} onChange={(e) => setName(e.target.value)} /></Field>
           <div className="flex gap-2">
             <Field label="Host" className="flex-1"><input className="input" value={host} onChange={(e) => setHost(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} inputMode="url" /></Field>
-            <Field label="Port" className="w-20"><input className="input" value={port} onChange={(e) => setPort(e.target.value)} inputMode="numeric" /></Field>
+            <Field label="Port" className="w-20"><input className="input" disabled={transport === "cloudflareAccess"} value={port} onChange={(e) => setPort(e.target.value)} inputMode="numeric" /></Field>
           </div>
+          <TransportField value={transport} onChange={value => { setTransport(value); if (value === "cloudflareAccess") setPort("22"); }} />
+          {transport === "cloudflareAccess" && <button type="button" className="btn-secondary" onClick={() => void invoke("cloudflare_forget", { host: saved.host }).catch(e => setError(errorMessage(e)))}>Forget Access login and close its tunnels</button>}
           <Field label="Username"><input className="input" value={username} onChange={(e) => setUsername(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} /></Field>
 
           <div className="grid grid-cols-2 gap-1 rounded-lg bg-surface p-1" role="radiogroup" aria-label="Authentication">
@@ -87,7 +93,7 @@ export function EditConnectionDialog({ saved, onSaved, onCancel }: { saved: Save
             <Choice checked={effectiveMode === "forget"} onChange={() => setMode("forget")}>{saved.hasCredentials ? "Forget saved credentials" : "Don't save credentials"}</Choice>
             {saved.hasCredentials && !keepAllowed && (
               <p className="mt-1 text-[11px] leading-relaxed text-warning">
-                The server, username or login type changed, so the saved credentials can't be reused. Enter them again or forget them.
+                The route, server, username or login type changed, so the saved credentials can't be reused. Enter them again or forget them.
               </p>
             )}
             {effectiveMode === "forget" && (
