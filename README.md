@@ -159,3 +159,35 @@ To remove the whole installation and its private data, uninstall **both**
 PocketXterm and PocketXTerm Local Shell; uninstalling the main APK does not
 uninstall the separate companion package. Copies already uploaded to a server
 remain there.
+
+
+## Cloudflare SSH routes
+
+Choose **Connection route** when creating/editing a saved session:
+
+- **Direct SSH** uses the normal server address and SSH port.
+- **WARP / Private network** requires the official Cloudflare One Agent enrolled
+  in your organization, with private DNS/routing/Gateway policy configured. On
+  Android the app requires an active VPN network before opening the connection.
+  Use **Open Cloudflare / VPN settings** to activate the client. A VPN indicator
+  alone does not prove organization enrollment or correct routing.
+- **Cloudflare Tunnel / Access** takes a public hostname such as
+  `ssh.example.com` (without scheme/path). It opens a verified WSS transport
+  directly inside the app; no user-run cloudflared command is required. Public
+  tunnels without Access login work too. When Access requires authentication,
+  use the sign-in panel to open your browser, then return to the app. Existing
+  waiting terminal connections continue after successful sign-in. SSH host-key
+  verification and server password/private key authentication still apply.
+
+Expired/rejected Access login requests another sign-in; policy denial is reported
+without endless browser retries. Optional remembered Access tokens are encrypted
+natively and never returned to the WebView. **Forget Access login** is available
+when editing a Cloudflare profile and closes that host's tunnels. This does not
+log the user out of their browser/identity provider.
+
+SFTP follows the same saved route with a separate connection. If a background
+upload needs login, it releases its source access, reports **needsLogin** and
+notifies the user. Sign in, then select the source again to retry. Completed files
+are retained; terminal commands and uploads are not replayed automatically.
+Changing a saved route requires re-entering or forgetting remembered SSH
+credentials so that an edit cannot silently redirect them to another route.

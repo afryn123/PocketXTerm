@@ -2,6 +2,66 @@
 
 Last checked: 16 December 2026.
 
+## New-session modal
+
+New opens a native HTML modal dialog above the saved-session list. The dialog
+contains focus, supports X/Cancel/Escape and scrolls within the visible keyboard
+viewport. An empty list shows a New hint instead of an inline form. The hostname
+placeholder is the generic `server.example.com` for every route.
+
+Frontend build and all 22 UI tests passed. The updated Android debug APK was
+installed in place and inspected on the phone: opening/closing the modal and
+switching to Cloudflare kept the generic placeholder. With the real IME open,
+the visible height reduced from 720 to 465 CSS pixels; the dialog remained inside
+the viewport, scrolled independently, and its Cancel button stayed reachable.
+No session was saved or connected during this UI check; temporary debug port
+forwarding was removed afterwards.
+
+## Cloudflare routes and verification
+
+Direct SSH, WARP/private-network SSH and public Cloudflare Tunnel/Access SSH
+are implemented for saved sessions and background SFTP. Existing profiles keep
+the direct route. Cloudflare authentication stays native; optional remembered
+app tokens use the encrypted vault and never appear in status IPC. Login expiry
+requests another browser sign-in. Background uploads needing login release their
+source grant and require explicit source selection/retry after sign-in.
+
+The final host checks passed: 40 Rust tests (one live-network test excluded from
+the default run), 22 frontend tests, Rust Clippy with warnings denied, frontend
+production compilation and Android arm64 debug APK compilation. The separate
+live Rust WSS probe to `argus.arjism.com` also passed without SSH credentials.
+Tests cover signed metadata/JWT scope and expiry, encrypted token record binding,
+cancelled-login persistence guards, same-application sharing, binary WSS traffic,
+socket cancellation and late handshake events after session closure.
+
+All 12 main-app instrumentation tests passed on the final APK on the connected
+Realme RMX2151 (Android 12): Cloudflare (3), SFTP/background cancellation (1),
+secure storage (3), SAF permissions (2), background/local isolation (2), and
+terminal/IME layout (1). The Cloudflare verification APK SHA-256 matched its build artifact:
+`d5029f6c5b2d8397ef051aad57d8cddeacbc6e652d904954d0c9c5a2954238b4`.
+Dummy uploads matched their source patterns, with no cancelled final/partial
+files left. The four Cloudflare/SFTP dummy markers were absent from retained
+device logs. Main APK inspection found no test bridge or dummy auth markers.
+
+An initial rerun of the live probe assumed the host was untrusted, but the phone
+already had a trusted key. That test attempted a dummy password login, rejected
+by the server; it used no saved user credentials. The corrected probe uses an
+invalid dummy private key, which fails local parsing before authentication if a
+key is already trusted, or disconnects at an unknown-key prompt. It preserves
+existing trust and never accepts a new live key. The corrected test passed.
+
+After the final run, the main test APK, loopback server, disposable Python tools,
+fixture files and port-22222 USB reverse mapping were removed. Only the main and
+local-shell application packages remain installed. The main app was reopened;
+existing user profiles, trust entries and Keystore data were preserved.
+
+The supplied endpoint accepted WSS without requesting Access login. Actual
+OTP/SSO renewal against an Access-protected application and organization-specific
+WARP routing remain unverified. The implementation does not change server or
+Cloudflare organization settings. An active Android VPN flag alone cannot prove
+correct WARP enrollment, routing or DNS. Protocol/unit tests and guarded browser
+launch tests do not replace an end-to-end test against those configurations.
+
 ## Implemented
 
 - Saved SSH sessions, one-tap native reconnect, password/private-key authentication,
@@ -93,6 +153,11 @@ Run other classes individually with a cold main process between classes:
 so AndroidX does not finish Tauri's last Activity before reporting the results.
 Companion class `com.pocketxterm.local.IsolationInstrumentedTest` uses runner
 `com.pocketxterm.local.test/androidx.test.runner.AndroidJUnitRunner`.
+
+`CloudflareInstrumentedTest` additionally takes `-e hostname <authorized public
+SSH tunnel hostname>`. It uses a deliberately invalid private key for its live
+probe and leaves existing trust unchanged. Browser launch is intercepted with a
+dummy URL; actual SSO and real WARP organization routing require separate setup.
 
 `TransferInstrumentedTest` requires `tests/sftp_server.py` on localhost:22222,
 Paramiko installed in a disposable host tools directory, `adb reverse tcp:22222

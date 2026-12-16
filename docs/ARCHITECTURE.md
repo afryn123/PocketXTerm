@@ -177,3 +177,57 @@ and secret, and a React WebView that renders UI. There is no backend server.
 These bounds and tests reduce specific resource and credential risks; they do
 not guarantee protection from a rooted/compromised device, a malicious document
 provider stuck inside kernel IO, OEM process killing, or undiscovered defects.
+
+
+## Cloudflare connection routes
+
+Saved profiles now include `transport`: direct, warp or cloudflareAccess. Missing
+fields in existing encrypted profiles default to direct. Both SSH and SFTP call
+the same native connector before `russh::client::connect_stream`. Changing a
+profile route requires replacing or forgetting stored SSH credentials, just like
+changing a host/account. Cloudflare host-key trust is namespaced separately from
+direct TCP trust and never uses a forwarding localhost address.
+
+On Android the WARP route checks that this app has an active VPN network before
+opening TCP. A generic VPN flag cannot prove Cloudflare organization enrollment,
+correct Split Tunnels configuration, Gateway policy or private DNS. The official
+Cloudflare One Agent manages those settings and credentials; PocketXterm opens
+that app (or VPN settings), without embedding a VPN or reading its tokens.
+Desktop development relies on OS routing and does not verify WARP enrollment.
+
+The Cloudflare route first attempts a TLS-verified WSS handshake, optionally with
+a valid app-scoped Access token. Unprotected published SSH tunnels work without
+Access login. Recognized Access authentication responses cause metadata discovery:
+RS256 signature/JWKS validation, requested hostname match, bounded metadata age
+and a restricted HTTPS `*.cloudflareaccess.com` auth domain. A 403 is treated as
+policy denial, not an endless login/retry loop. There is no direct TCP fallback.
+
+Access sign-in follows cloudflared's encrypted CLI transfer protocol, referenced
+at upstream commit a7753e7d3d132c5d93987ed7cd021189edfce97f. A fresh native X25519
+keypair is generated per attempt. Only a public transfer capability goes to the
+external browser URL; the encrypted relay response is opened with NaCl-compatible
+XSalsa20-Poly1305 and its returned app JWT is verified for signature, issuer,
+audience, expiry and not-before. The broader organization token is discarded.
+This is a protocol implementation, not an official Cloudflare mobile SDK.
+
+Only native code handles tokens. Optional persistence uses the existing Keystore/
+DPAPI authenticated record encryption under a separate record context. Secrets
+are not returned by status IPC, passed to shell commands, written to shared
+storage, logged in HTTP dumps, or sent across redirect hosts. TLS verification
+cannot be disabled. The ring TLS backend matches the project's Android NDK
+requirements and currently provides conventional TLS rather than post-quantum TLS.
+
+Concurrent login is serialized by verified organization/application audience.
+Waiting hosts with the same verified scope may share the resulting app token;
+JWTs are still bound to each verified destination for storage/use. Native caches
+and login coordination maps have a maximum of 16 entries. Logout epochs and vault
+write guards prevent late writes restoring a forgotten login. Forgetting a host
+also cancels its active WSS streams. Local forget does not revoke the browser's
+SSO session or sign the user out of their identity provider.
+
+The WSS adapter implements the native byte stream directly, with bounded frame/
+write buffers and cancellation, without a local TCP listener or orphan pump task.
+Foreground interactive sessions wait for user sign-in for a bounded period.
+Background transfers needing authentication finalize with needsLogin, close their
+source grant/socket and display a sign-in notification. The user signs in and
+selects the source again; commands/uploads are never replayed automatically.
