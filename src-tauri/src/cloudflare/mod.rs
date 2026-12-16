@@ -774,4 +774,46 @@ mod tests {
         super::validate_hostname(&host).unwrap();
         println!("{}", super::ws::connect_public_probe(&host).await.unwrap());
     }
+    /// Interactive: opens the desktop browser and waits for the tester to sign
+    /// in. The token stays in memory; only the SSH banner check is printed.
+    #[tokio::test]
+    #[ignore = "interactive Access sign-in in the desktop browser"]
+    async fn live_access_login_and_ssh_banner() {
+        use futures_util::StreamExt;
+        let _ = auth::tls_provider().install_default();
+        let host =
+            std::env::var("POCKETXTERM_CF_ACCESS_HOST").expect("set POCKETXTERM_CF_ACCESS_HOST");
+        let info = auth::discover(&host).await.unwrap();
+        println!("discovered Access application on {}", info.auth_domain);
+        let exchange = auth::Exchange::new(&info).unwrap();
+        super::open_browser(exchange.browser_url.as_str())
+            .await
+            .unwrap();
+        println!("browser opened; waiting for sign-in");
+        let token = exchange
+            .receive(&info, CancellationToken::new())
+            .await
+            .unwrap();
+        println!("app token received and verified");
+        let mut socket = match super::ws::open(&info.host, Some(&token.jwt)).await {
+            Ok(socket) => socket,
+            Err(super::ws::OpenError::LoginRequired) => {
+                panic!("Access still requires login with the verified token")
+            }
+            Err(super::ws::OpenError::Failure(e)) => panic!("tunnel failed: {e}"),
+        };
+        let first = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap();
+        match first {
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(b))) => {
+                assert!(b.starts_with(b"SSH-2.0-"), "unexpected first bytes");
+                println!("SSH banner received through Access-protected tunnel");
+            }
+            other => panic!(
+                "unexpected first message: {:?}",
+                other.map(|m| m.map(|m| m.len()))
+            ),
+        }
+    }
 }

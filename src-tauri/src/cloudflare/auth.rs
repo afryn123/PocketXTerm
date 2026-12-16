@@ -276,30 +276,35 @@ impl Exchange {
     pub fn new(info: &AppInfo) -> AppResult<Self> {
         let secret = SecretKey::generate(&mut OsRng);
         let public = URL_SAFE.encode(secret.public_key().as_bytes());
-        let mut redirect = Url::parse(&format!("https://{}/", info.host)).map_err(|_| invalid())?;
-        redirect
-            .query_pairs_mut()
-            .append_pair("token", &public)
-            .append_pair("aud", &info.audience);
-        let mut browser_url = redirect.clone();
-        browser_url.set_path("/cdn-cgi/access/cli");
-        browser_url
-            .query_pairs_mut()
-            .append_pair("redirect_url", redirect.as_str())
-            .append_pair("send_org_token", "true")
+        // Byte-for-byte the URL cloudflared builds (useHostOnly, sorted query,
+        // no trailing slash, no close_interstitial): the Access edge only
+        // hands the token to the relay for this exact shape.
+        let redirect = format!(
+            "https://{}?{}",
+            info.host,
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("aud", &info.audience)
+                .append_pair("token", &public)
+                .finish()
+        );
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("aud", &info.audience)
             .append_pair("edge_token_transfer", "true")
-            .append_pair("close_interstitial", "true");
+            .append_pair("redirect_url", &redirect)
+            .append_pair("send_org_token", "true")
+            .append_pair("token", &public)
+            .finish();
+        let browser_url = Url::parse(&format!("https://{}/cdn-cgi/access/cli?{query}", info.host))
+            .map_err(|_| invalid())?;
         let relay = if info.auth_domain.ends_with(".fed.cloudflareaccess.com") {
             "login.fed.cloudflareaccess.org"
         } else {
             "login.cloudflareaccess.org"
         };
-        let mut transfer_url =
-            Url::parse(&format!("https://{relay}/transfer/")).map_err(|_| invalid())?;
-        transfer_url
-            .path_segments_mut()
-            .map_err(|_| invalid())?
-            .push(&public);
+        // Exactly cloudflared's storeURL + "transfer/" + key. (Pushing a path
+        // segment onto ".../transfer/" would produce "transfer//key".)
+        let transfer_url =
+            Url::parse(&format!("https://{relay}/transfer/{public}")).map_err(|_| invalid())?;
         Ok(Self {
             secret,
             browser_url,
@@ -329,16 +334,30 @@ impl Exchange {
     ) -> AppResult<TokenRecord> {
         let http = client()?;
         let polling = async {
+            let mut failures = 0u32;
             loop {
-                let response = http
-                    .get(self.transfer_url.clone())
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        AppError::Cloudflare(
+                // The relay long-polls (~55 s). On phones the app is often frozen
+                // or loses its socket while the browser is in front, so transient
+                // failures retry within the overall deadline instead of aborting.
+                let response = match http.get(self.transfer_url.clone()).send().await {
+                    Ok(response) if response.status().is_server_error() && failures < 20 => {
+                        failures += 1;
+                        drop(response);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    Ok(response) => response,
+                    Err(_) if failures < 20 => {
+                        failures += 1;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        return Err(AppError::Cloudflare(
                             "Cloudflare login connection failed; retry sign in".into(),
-                        )
-                    })?;
+                        ))
+                    }
+                };
                 if response.status() == reqwest::StatusCode::OK {
                     let key = response
                         .headers()
@@ -459,6 +478,16 @@ mod tests {
             assert!(auth_domain(h).is_err());
         }
     }
+    #[tokio::test]
+    #[ignore = "requires POCKETXTERM_CF_ACCESS_HOST, an Access-protected hostname; no credentials are used"]
+    async fn live_access_discovery() {
+        let host =
+            std::env::var("POCKETXTERM_CF_ACCESS_HOST").expect("set POCKETXTERM_CF_ACCESS_HOST");
+        let info = discover(&host).await.unwrap();
+        assert!(info.auth_domain.ends_with(".cloudflareaccess.com"));
+        let exchange = Exchange::new(&info).unwrap();
+        assert_eq!(exchange.browser_url.host_str(), Some(info.host.as_str()));
+    }
     #[test]
     fn exchange_matches_nacl_wire_format_and_is_fresh() {
         let info = AppInfo {
@@ -469,7 +498,40 @@ mod tests {
         let exchange = Exchange::new(&info).unwrap();
         let other = Exchange::new(&info).unwrap();
         assert_ne!(exchange.transfer_url, other.transfer_url);
+        assert_eq!(
+            exchange.transfer_url.as_str(),
+            format!(
+                "https://login.cloudflareaccess.org/transfer/{}",
+                URL_SAFE.encode(exchange.secret.public_key().as_bytes())
+            )
+        );
         assert_eq!(exchange.browser_url.path(), "/cdn-cgi/access/cli");
+        // Same shape as cloudflared's buildRequestURL (sorted keys, host-only redirect).
+        let public = URL_SAFE.encode(exchange.secret.public_key().as_bytes());
+        let pairs: Vec<(String, String)> =
+            exchange.browser_url.query_pairs().into_owned().collect();
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "aud",
+                "edge_token_transfer",
+                "redirect_url",
+                "send_org_token",
+                "token"
+            ]
+        );
+        let redirect = &pairs[2].1;
+        assert!(redirect.starts_with("https://ssh.example.com?aud=abc123&token="));
+        assert_eq!(
+            Url::parse(redirect)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "token")
+                .unwrap()
+                .1,
+            public
+        );
         let sender = SecretKey::generate(&mut OsRng);
         let cipher = SalsaBox::new(&exchange.secret.public_key(), &sender);
         let nonce = crypto_box::Nonce::from_slice(&[7u8; 24]);
