@@ -2,7 +2,7 @@ use crate::{
     error::{AppError, AppResult},
     ssh::{client::AuthMethod, events::SessionEvent},
     state::AppState,
-    storage::{SaveConnection, SavedConnection, SavedStore},
+    storage::{SaveConnection, SavedConnection, SavedStore, UpdateConnection},
 };
 use std::sync::Arc;
 use tauri::{
@@ -29,16 +29,39 @@ pub async fn saved_save(
         .map_err(|_| AppError::Storage)?
 }
 
-#[tauri::command]
-pub async fn saved_delete(store: State<'_, Arc<SavedStore>>, id: String) -> AppResult<()> {
-    if crate::transfers::summaries().iter().any(|job| {
+/// Transfers resolve their target from the saved profile, so the profile must
+/// not change or disappear while one is running or has remote leftovers.
+fn has_pending_transfers(id: &str) -> bool {
+    crate::transfers::summaries().iter().any(|job| {
         job.profile_id == id
             && (job.partial.is_some()
                 || matches!(
                     job.state.as_str(),
                     "queued" | "connecting" | "transferring" | "cancelling"
                 ))
-    }) {
+    })
+}
+
+#[tauri::command]
+pub async fn saved_update(
+    store: State<'_, Arc<SavedStore>>,
+    request: UpdateConnection,
+) -> AppResult<SavedConnection> {
+    if has_pending_transfers(&request.id) {
+        return Err(AppError::InvalidInput(
+            "finish transfers and clean temporary remote files before editing this saved connection"
+                .into(),
+        ));
+    }
+    let store = Arc::clone(&store);
+    tauri::async_runtime::spawn_blocking(move || store.update(request))
+        .await
+        .map_err(|_| AppError::Storage)?
+}
+
+#[tauri::command]
+pub async fn saved_delete(store: State<'_, Arc<SavedStore>>, id: String) -> AppResult<()> {
+    if has_pending_transfers(&id) {
         return Err(AppError::InvalidInput("finish transfers and clean temporary remote files before deleting this saved connection".into()));
     }
     let store = Arc::clone(&store);

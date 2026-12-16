@@ -128,6 +128,12 @@ Android UID and private HOME, so shell commands cannot read the main app's SSH
 vault or use its Keystore key. This is a basic Android shell; Termux package
 management and a Linux distribution are not included.
 
+The companion bundles **nano**, **ssh**, **scp** and **ssh-keygen** (arm64),
+cross-compiled from upstream sources by
+[`scripts/local-tools`](scripts/local-tools/README.md). Keys and
+`known_hosts` live in the companion's private `~/.ssh`, separate from the main
+app's encrypted vault. Type `pxhelp` in the local terminal for a summary.
+
 While sessions run, an ongoing notification opens the app or **Stop all** closes
 sessions, cancels transfers and exits after cleanup. Android or OEM battery
 policies can still stop the process; a force-stop cannot preserve a live shell.

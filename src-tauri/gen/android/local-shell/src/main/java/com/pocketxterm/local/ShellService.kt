@@ -11,6 +11,14 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Command name -> bundled executable in nativeLibraryDir. */
+private val TOOLS = mapOf(
+    "nano" to "libnano.so",
+    "ssh" to "libssh.so",
+    "scp" to "libscp.so",
+    "ssh-keygen" to "libssh-keygen.so",
+)
+
 object NativePty {
     init { System.loadLibrary("localpty") }
     external fun open(home: String, cols: Int, rows: Int): IntArray?
@@ -72,6 +80,7 @@ class ShellService : Service() {
                     val home = File(noBackupFilesDir, "home").apply { mkdirs() }
                     File(home, "tmp").mkdirs()
                     installProfile(home)
+                    installTools(home)
                     val handle = NativePty.open(home.absolutePath, cols, rows) ?: error("PTY unavailable")
                     val shell = Shell("local-" + UUID.randomUUID(), handle[0], handle[1])
                     while (shells.size >= 16) { val old = shells.values.firstOrNull { it.closed.get() } ?: break; shells.remove(old.id) }
@@ -141,6 +150,28 @@ class ShellService : Service() {
             val temp = File(dir, "mkshrc.tmp")
             temp.writeBytes(bundled)
             if (!temp.renameTo(target)) temp.delete()
+        } catch (_: Exception) {}
+    }
+    /**
+     * Links the bundled tools into $HOME/.pocketxterm/bin (first on PATH, see
+     * pty.c). Android only lets apps execute files from nativeLibraryDir, so
+     * the tools ship as lib*.so and get their real names through symlinks.
+     * nativeLibraryDir changes on every update, so links are refreshed.
+     */
+    private fun installTools(home: File) {
+        try {
+            val bin = File(home, ".pocketxterm/bin").apply { mkdirs() }
+            val libraries = File(applicationInfo.nativeLibraryDir)
+            for ((name, library) in TOOLS) {
+                val target = File(libraries, library)
+                val link = File(bin, name)
+                val current = try { android.system.Os.readlink(link.path) } catch (_: Exception) { null }
+                if (!target.isFile) { link.delete(); continue }
+                if (current != target.path) {
+                    link.delete()
+                    android.system.Os.symlink(target.path, link.path)
+                }
+            }
         } catch (_: Exception) {}
     }
     private fun closeAll() { shells.values.forEach { it.running.set(false) } }

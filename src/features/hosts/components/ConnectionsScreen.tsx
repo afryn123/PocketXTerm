@@ -1,7 +1,9 @@
 import { CredentialsDialog } from "./CredentialsDialog";
+import { EditConnectionDialog } from "./EditConnectionDialog";
+import { isDraftDirty, loadDraft } from "@/app/uiState";
 import { selectTransfer } from "@/features/transfers/Transfers";
 import { useEffect, useState } from "react";
-import { FolderKey, KeyRound, LockKeyhole, Plus, RefreshCw, Trash2, TerminalSquare, Upload } from "lucide-react";
+import { FolderKey, KeyRound, LockKeyhole, Pencil, Plus, RefreshCw, Trash2, TerminalSquare, Upload } from "lucide-react";
 import { errorMessage, savedConnections, type AuthMethod, type SavedConnection } from "@/lib/tauri";
 import { isLive, useSessions } from "@/features/sessions/store";
 import { openSession } from "@/features/terminal/services/terminalRegistry";
@@ -11,10 +13,12 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
   const [connections, setConnections] = useState<SavedConnection[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [showForm, setShowForm] = useState(false);
+  // Reopen a half-filled form after the app returns from the background.
+  const [showForm, setShowForm] = useState(() => isDraftDirty(loadDraft()));
   const [busy, setBusy] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [prompt, setPrompt] = useState<SavedConnection | null>(null);
+  const [editing, setEditing] = useState<SavedConnection | null>(null);
   const sessions = useSessions((s) => s.sessions);
 
   const refresh = async () => {
@@ -68,6 +72,7 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
                     {connected && <span className="h-2 w-2 shrink-0 rounded-full bg-success" aria-label="Active session" />}
                     {connection.hasCredentials && <LockKeyhole size={13} className="shrink-0 text-fg-muted" aria-label="Credentials saved securely" />}
                   </button>
+                  <button disabled={busy !== null} onClick={() => setEditing(connection)} className="flex min-w-10 items-center justify-center text-fg-muted active:text-accent" aria-label={`Edit ${connection.name}`}><Pencil size={15} /></button>
                   <button disabled={busy !== null} onClick={() => selectTransfer(connection)} className="flex min-w-10 items-center justify-center text-accent" aria-label={`Upload to ${connection.name}`}><Upload size={15} /></button>
                   <button disabled={busy !== null} onClick={() => setDeleteId(deleteId === connection.id ? null : connection.id)} className="flex min-w-10 items-center justify-center text-fg-muted active:text-danger" aria-label={`Delete ${connection.name}`}><Trash2 size={15} /></button>
                 </div>
@@ -80,6 +85,14 @@ export function ConnectionsScreen({ onConnected }: { onConnected: () => void }) 
       {!loading && connections.length === 0 && !error && <p className="px-4 py-2 text-xs text-fg-muted">Save a session below to reconnect from this list.</p>}
       {(showForm || (!loading && connections.length === 0)) && (
         <QuickConnect onConnected={onConnected} onSaved={(saved) => { setConnections((items) => [saved, ...items]); setShowForm(false); }} onCancel={connections.length > 0 ? () => setShowForm(false) : undefined} />
+      )}
+      {editing && (
+        <EditConnectionDialog
+          key={editing.id}
+          saved={editing}
+          onCancel={() => setEditing(null)}
+          onSaved={(updated) => { setConnections((items) => items.map((item) => (item.id === updated.id ? updated : item))); setEditing(null); }}
+        />
       )}
       {prompt && <CredentialsDialog key={prompt.id} saved={prompt} onCancel={() => setPrompt(null)} onConnect={(auth) => void connect(prompt, auth)} />}
     </div>

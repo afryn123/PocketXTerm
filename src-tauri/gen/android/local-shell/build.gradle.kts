@@ -7,7 +7,13 @@ android {
     compileSdk = 37
     defaultConfig { applicationId = "com.pocketxterm.local"; minSdk = 24; targetSdk = 37; versionCode = 1; versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
-    sourceSets.getByName("main").jniLibs.srcDir("build/native")
+    // build/native: the PTY library; prebuilt/jniLibs: nano, ssh, scp and
+    // ssh-keygen from scripts/local-tools (packaged as lib*.so so Android
+    // installs them as executable files).
+    sourceSets.getByName("main").jniLibs.srcDirs("build/native", "prebuilt/jniLibs")
+    // The tools are exec()'d, so they must be extracted to nativeLibraryDir
+    // instead of staying compressed inside the APK.
+    packaging { jniLibs { useLegacyPackaging = true } }
     buildTypes {
         getByName("release") {
             // Must match the main app's certificate (see app/build.gradle.kts).

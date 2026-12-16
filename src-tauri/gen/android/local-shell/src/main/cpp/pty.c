@@ -18,20 +18,22 @@ JNIEXPORT jintArray JNICALL Java_com_pocketxterm_local_NativePty_open(JNIEnv *en
     (void)self;
     const char *home = (*env)->GetStringUTFChars(env, directory, NULL);
     if (!home) return NULL;
-    char home_env[4096], tmp_env[4096], rc_env[4096], slave_name[128];
+    char home_env[4096], tmp_env[4096], rc_env[4096], path_env[4096], slave_name[128];
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     if (master < 0 || grantpt(master) || unlockpt(master) || ptsname_r(master, slave_name, sizeof(slave_name))) {
         if (master >= 0) close(master);
         (*env)->ReleaseStringUTFChars(env, directory, home); return NULL;
     }
     if (snprintf(home_env, sizeof(home_env), "HOME=%s", home) >= (int)sizeof(home_env) || snprintf(tmp_env, sizeof(tmp_env), "TMPDIR=%s/tmp", home) >= (int)sizeof(tmp_env)
-        || snprintf(rc_env, sizeof(rc_env), "ENV=%s/.pocketxterm/mkshrc", home) >= (int)sizeof(rc_env)) {
+        || snprintf(rc_env, sizeof(rc_env), "ENV=%s/.pocketxterm/mkshrc", home) >= (int)sizeof(rc_env)
+        // Bundled tools (nano, ssh, scp, ssh-keygen) first; see installTools().
+        || snprintf(path_env, sizeof(path_env), "PATH=%s/.pocketxterm/bin:/system/bin:/system/xbin", home) >= (int)sizeof(path_env)) {
         close(master); (*env)->ReleaseStringUTFChars(env, directory, home); return NULL;
     }
     char *argv[] = {"sh", "-i", NULL};
     // ENV: interactive mksh runs this profile (prompt, colors, aliases) instead
     // of /system/etc/mkshrc. A missing file is ignored by the shell.
-    char *vars[] = {home_env, tmp_env, rc_env, "PATH=/system/bin:/system/xbin", "TERM=xterm-256color", "LANG=C.UTF-8", "COLORTERM=truecolor", NULL};
+    char *vars[] = {home_env, tmp_env, rc_env, path_env, "TERM=xterm-256color", "LANG=C.UTF-8", "COLORTERM=truecolor", NULL};
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit)) limit.rlim_cur = 65536;
     struct winsize size = {.ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols};

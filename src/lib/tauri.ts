@@ -69,9 +69,26 @@ export interface SaveConnectionRequest {
   rememberCredentials: boolean;
 }
 
+/** Stored secrets never reach JavaScript, so an edit can only keep, replace or forget them. */
+export type CredentialChange =
+  | { action: "keep" }
+  | { action: "replace"; auth: AuthMethod }
+  | { action: "forget" };
+
+export interface UpdateConnectionRequest {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: SavedConnection["authType"];
+  credentials: CredentialChange;
+}
+
 export const savedConnections = {
   list: () => invoke<SavedConnection[]>("saved_list"),
   save: (request: SaveConnectionRequest) => invoke<SavedConnection>("saved_save", { request }),
+  update: (request: UpdateConnectionRequest) => invoke<SavedConnection>("saved_update", { request }),
   delete: (id: string) => invoke<void>("saved_delete", { id }),
 };
 

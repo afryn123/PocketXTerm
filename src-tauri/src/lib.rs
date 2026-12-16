@@ -35,6 +35,7 @@ pub fn run() {
             commands::ssh::ssh_session_count,
             commands::saved::saved_list,
             commands::saved::saved_save,
+            commands::saved::saved_update,
             commands::saved::saved_delete,
             commands::saved::saved_connect,
             commands::ssh::session_list,

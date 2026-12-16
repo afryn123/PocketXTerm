@@ -36,6 +36,29 @@ pub struct SaveConnection {
     pub remember_credentials: bool,
 }
 
+/// What to do with the stored credentials when a saved connection is edited.
+/// Stored secrets are never sent to the WebView, so "keep" is the only way to
+/// retain them without re-entering them.
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+pub enum CredentialChange {
+    Keep,
+    Replace { auth: AuthMethod },
+    Forget,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConnection {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_type: String,
+    pub credentials: CredentialChange,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredConnection {
@@ -195,53 +218,24 @@ impl SavedStore {
 
     pub fn save(&self, request: SaveConnection) -> AppResult<SavedConnection> {
         let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
-        let name = request.name.trim().to_owned();
-        if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
-            return Err(AppError::InvalidInput(
-                "session name must be 1–80 characters".into(),
-            ));
-        }
+        let auth_type = auth_type_of(&request.auth)?.to_owned();
+        let profile = validated_profile(
+            &request.name,
+            &request.host,
+            request.port,
+            &request.username,
+            auth_type,
+        )?;
         let connection = ConnectParams {
-            host: request.host.trim().to_owned(),
-            port: request.port,
-            username: request.username.trim().to_owned(),
+            host: profile.host.clone(),
+            port: profile.port,
+            username: profile.username.clone(),
             auth: request.auth,
             cols: 80,
             rows: 24,
             timeout_secs: None,
             keepalive_secs: None,
             term: None,
-        };
-        connection.validate()?;
-        let auth_type = match &connection.auth {
-            AuthMethod::Password { password } => {
-                if password.len() > 16 * 1024 {
-                    return Err(AppError::InvalidInput("password is too large".into()));
-                }
-                "password"
-            }
-            AuthMethod::PrivateKey {
-                private_key,
-                passphrase,
-            } => {
-                if private_key.trim().is_empty()
-                    || private_key.len() > 256 * 1024
-                    || passphrase.as_ref().is_some_and(|p| p.len() > 16 * 1024)
-                {
-                    return Err(AppError::InvalidInput(
-                        "private key or passphrase is invalid".into(),
-                    ));
-                }
-                "privateKey"
-            }
-        }
-        .to_owned();
-        let profile = StoredConnection {
-            name,
-            host: connection.host,
-            port: connection.port,
-            username: connection.username,
-            auth_type,
         };
         let id = uuid::Uuid::new_v4().to_string();
         let payload = self.encode(&format!("profile:{id}"), &profile)?;
@@ -254,6 +248,81 @@ impl SavedStore {
         self.database()?.execute("INSERT INTO saved_connections (id, payload, credentials, created_at) VALUES (?1, ?2, ?3, ?4)", params![id, payload, credentials, created_at])
             .map_err(|_| AppError::Storage)?;
         Ok(profile.summary(id, created_at, None, request.remember_credentials))
+    }
+
+    /// Edits a saved connection. Stored credentials can only be kept when the
+    /// target (host, port, username) and the auth type are unchanged, so an
+    /// edit can never redirect a remembered secret to a different server.
+    pub fn update(&self, request: UpdateConnection) -> AppResult<SavedConnection> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        let UpdateConnection {
+            id,
+            name,
+            host,
+            port,
+            username,
+            auth_type,
+            credentials: change,
+        } = request;
+        if auth_type != "password" && auth_type != "privateKey" {
+            return Err(AppError::InvalidInput(
+                "authentication type is not valid".into(),
+            ));
+        }
+        let profile = validated_profile(&name, &host, port, &username, auth_type)?;
+
+        let mut db = self.database()?;
+        let transaction = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| AppError::Storage)?;
+        let (payload, stored_credentials, created_at, last_used_at): (
+            Vec<u8>,
+            Option<Vec<u8>>,
+            i64,
+            Option<i64>,
+        ) = transaction
+            .query_row(
+                "SELECT payload, credentials, created_at, last_used_at FROM saved_connections WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| AppError::Storage)?
+            .ok_or(AppError::SavedConnectionNotFound)?;
+        let previous: StoredConnection = self.decode(&format!("profile:{id}"), &payload)?;
+
+        let credentials = match change {
+            CredentialChange::Forget => None,
+            CredentialChange::Replace { auth } => {
+                if auth_type_of(&auth)? != profile.auth_type {
+                    return Err(AppError::InvalidInput(
+                        "the credentials do not match the authentication type".into(),
+                    ));
+                }
+                Some(self.encode(&format!("credential:{id}"), &auth)?)
+            }
+            CredentialChange::Keep => match stored_credentials {
+                None => None,
+                Some(blob) => {
+                    if !previous.same_target(&profile) || previous.auth_type != profile.auth_type {
+                        return Err(AppError::InvalidInput(
+                            "enter the credentials again after changing the host, port, username or authentication type".into(),
+                        ));
+                    }
+                    Some(blob)
+                }
+            },
+        };
+
+        let payload = self.encode(&format!("profile:{id}"), &profile)?;
+        transaction
+            .execute(
+                "UPDATE saved_connections SET payload = ?1, credentials = ?2 WHERE id = ?3",
+                params![payload, credentials, id],
+            )
+            .map_err(|_| AppError::Storage)?;
+        transaction.commit().map_err(|_| AppError::Storage)?;
+        Ok(profile.summary(id, created_at, last_used_at, credentials.is_some()))
     }
 
     pub fn list(&self) -> AppResult<Vec<SavedConnection>> {
@@ -397,7 +466,78 @@ impl SavedStore {
     }
 }
 
+/// Validates the non-secret part of a profile (shared by save and update).
+fn validated_profile(
+    name: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    auth_type: String,
+) -> AppResult<StoredConnection> {
+    let name = name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err(AppError::InvalidInput(
+            "session name must be 1–80 characters".into(),
+        ));
+    }
+    let profile = StoredConnection {
+        name,
+        host: host.trim().to_owned(),
+        port,
+        username: username.trim().to_owned(),
+        auth_type,
+    };
+    // ConnectParams owns the host/port/username rules; the auth is not
+    // inspected by validate(), so a placeholder is enough here.
+    ConnectParams {
+        host: profile.host.clone(),
+        port: profile.port,
+        username: profile.username.clone(),
+        auth: AuthMethod::Password {
+            password: String::new(),
+        },
+        cols: 80,
+        rows: 24,
+        timeout_secs: None,
+        keepalive_secs: None,
+        term: None,
+    }
+    .validate()?;
+    Ok(profile)
+}
+
+fn auth_type_of(auth: &AuthMethod) -> AppResult<&'static str> {
+    match auth {
+        AuthMethod::Password { password } => {
+            if password.len() > 16 * 1024 {
+                return Err(AppError::InvalidInput("password is too large".into()));
+            }
+            Ok("password")
+        }
+        AuthMethod::PrivateKey {
+            private_key,
+            passphrase,
+        } => {
+            if private_key.trim().is_empty()
+                || private_key.len() > 256 * 1024
+                || passphrase.as_ref().is_some_and(|p| p.len() > 16 * 1024)
+            {
+                return Err(AppError::InvalidInput(
+                    "private key or passphrase is invalid".into(),
+                ));
+            }
+            Ok("privateKey")
+        }
+    }
+}
+
 impl StoredConnection {
+    /// Same server and account (host compared like trusted host keys).
+    fn same_target(&self, other: &StoredConnection) -> bool {
+        host_id(&self.host, self.port) == host_id(&other.host, other.port)
+            && self.username == other.username
+    }
+
     fn summary(
         &self,
         id: String,

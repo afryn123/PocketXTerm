@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Zap } from "lucide-react";
+import { clearDraft, loadDraft, saveDraft } from "@/app/uiState";
 import { errorMessage, savedConnections, type AuthMethod, type SavedConnection } from "@/lib/tauri";
 import { openSession } from "@/features/terminal/services/terminalRegistry";
 
@@ -7,18 +8,27 @@ type AuthType = "password" | "privateKey";
 
 /** Credentials are transient form state; only native code persists them. */
 export function QuickConnect({ onConnected, onSaved, onCancel }: { onConnected: () => void; onSaved?: (connection: SavedConnection) => void; onCancel?: () => void }) {
-  const [host, setHost] = useState("");
-  const [port, setPort] = useState("22");
-  const [username, setUsername] = useState("");
-  const [authType, setAuthType] = useState<AuthType>("password");
+  // Non-secret fields survive the app being minimized or the WebView reloading.
+  const [draft] = useState(loadDraft);
+  const [host, setHost] = useState(draft?.host ?? "");
+  const [port, setPort] = useState(draft?.port ?? "22");
+  const [username, setUsername] = useState(draft?.username ?? "");
+  const [authType, setAuthType] = useState<AuthType>(draft?.authType ?? "password");
   const [password, setPassword] = useState("");
   const [privateKey, setPrivateKey] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [save, setSave] = useState(false);
-  const [name, setName] = useState("");
-  const [rememberCredentials, setRememberCredentials] = useState(true);
+  const [save, setSave] = useState(draft?.save ?? false);
+  const [name, setName] = useState(draft?.name ?? "");
+  const [rememberCredentials, setRememberCredentials] = useState(draft?.rememberCredentials ?? true);
   const [busy, setBusy] = useState(false);
+  const finished = useRef(false);
+
+  useEffect(() => {
+    if (!finished.current) saveDraft({ host, port, username, authType, save, name, rememberCredentials });
+  }, [host, port, username, authType, save, name, rememberCredentials]);
+
+  const done = () => { finished.current = true; clearDraft(); };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -44,12 +54,14 @@ export function QuickConnect({ onConnected, onSaved, onCancel }: { onConnected: 
         const saved = await savedConnections.save({ name: name.trim() || title, host: host.trim(), port: portNum, username: username.trim(), auth, rememberCredentials });
         // Clear secrets as soon as native storage has accepted them.
         setPassword(""); setPassphrase(""); setPrivateKey("");
+        done();
         onSaved?.(saved);
         if (saveOnly) return;
         await openSession({ title: saved.name, saved, auth: rememberCredentials ? undefined : auth });
       } else {
         await openSession({ title, params: { host: host.trim(), port: portNum, username: username.trim(), auth, timeoutSecs: 20, keepaliveSecs: 30 } });
         setPassword(""); setPassphrase(""); setPrivateKey("");
+        done();
       }
       onConnected();
     } catch (err) {
@@ -142,7 +154,7 @@ export function QuickConnect({ onConnected, onSaved, onCancel }: { onConnected: 
         {busy ? "Please wait…" : save ? "Save & connect" : "Connect"}
       </button>
       {save && <button type="submit" value="save" className="btn-secondary">Save without connecting</button>}
-      {onCancel && <button type="button" className="min-h-9 text-xs text-fg-muted" onClick={onCancel}>Back to saved sessions</button>}
+      {onCancel && <button type="button" className="min-h-9 text-xs text-fg-muted" onClick={() => { done(); onCancel(); }}>Back to saved sessions</button>}
       </fieldset>
     </form>
   );

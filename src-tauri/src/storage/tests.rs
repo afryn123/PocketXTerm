@@ -199,3 +199,198 @@ fn query_parameters_cannot_delete_other_profiles() {
     ));
     assert_eq!(store.list().unwrap().len(), 1);
 }
+
+fn edit(id: &str, credentials: CredentialChange) -> UpdateConnection {
+    UpdateConnection {
+        id: id.into(),
+        name: "Production".into(),
+        host: "private-host.example".into(),
+        port: 2222,
+        username: "deployment".into(),
+        auth_type: "password".into(),
+        credentials,
+    }
+}
+
+fn stored_password(store: &SavedStore, id: &str) -> Option<String> {
+    let params = store.connect_params(id, None, 80, 24).ok()?;
+    match &params.auth {
+        AuthMethod::Password { password } => Some(password.clone()),
+        AuthMethod::PrivateKey { .. } => None,
+    }
+}
+
+#[test]
+fn edit_renames_and_keeps_credentials_for_the_same_server() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    let mut change = edit(&saved.id, CredentialChange::Keep);
+    change.name = "Renamed".into();
+    // Host comparison is case-insensitive, like trusted host keys.
+    change.host = "PRIVATE-HOST.example".into();
+    let updated = store.update(change).unwrap();
+    assert_eq!(updated.name, "Renamed");
+    assert!(updated.has_credentials);
+    assert_eq!(updated.created_at, saved.created_at);
+    assert_eq!(
+        stored_password(&store, &saved.id).as_deref(),
+        Some("test-secret-not-for-production-7c985f")
+    );
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn edit_cannot_redirect_remembered_credentials_to_another_target() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    for change in [
+        UpdateConnection {
+            host: "attacker.example".into(),
+            ..edit(&saved.id, CredentialChange::Keep)
+        },
+        UpdateConnection {
+            port: 22,
+            ..edit(&saved.id, CredentialChange::Keep)
+        },
+        UpdateConnection {
+            username: "root".into(),
+            ..edit(&saved.id, CredentialChange::Keep)
+        },
+    ] {
+        assert!(matches!(
+            store.update(change),
+            Err(AppError::InvalidInput(_))
+        ));
+    }
+    // Nothing changed after the rejected edits.
+    let listed = &store.list().unwrap()[0];
+    assert_eq!(listed.host, "private-host.example");
+    assert_eq!(listed.port, 2222);
+    assert_eq!(listed.username, "deployment");
+}
+
+#[test]
+fn edit_with_new_credentials_may_change_target_and_auth_type() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    let change = UpdateConnection {
+        host: "new-host.example".into(),
+        auth_type: "privateKey".into(),
+        ..edit(
+            &saved.id,
+            CredentialChange::Replace {
+                auth: AuthMethod::PrivateKey {
+                    private_key: "-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n".into(),
+                    passphrase: Some("fixture-passphrase".into()),
+                },
+            },
+        )
+    };
+    let updated = store.update(change).unwrap();
+    assert_eq!(updated.host, "new-host.example");
+    assert_eq!(updated.auth_type, "privateKey");
+    assert!(matches!(
+        store.connect_params(&saved.id, None, 80, 24).unwrap().auth,
+        AuthMethod::PrivateKey { .. }
+    ));
+}
+
+#[test]
+fn edit_rejects_mismatched_auth_and_keep_across_auth_types() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    // Password credentials for a profile declared as private key.
+    let mismatched = UpdateConnection {
+        auth_type: "privateKey".into(),
+        ..edit(
+            &saved.id,
+            CredentialChange::Replace {
+                auth: AuthMethod::Password {
+                    password: "new".into(),
+                },
+            },
+        )
+    };
+    assert!(matches!(
+        store.update(mismatched),
+        Err(AppError::InvalidInput(_))
+    ));
+    let keep_other_type = UpdateConnection {
+        auth_type: "privateKey".into(),
+        ..edit(&saved.id, CredentialChange::Keep)
+    };
+    assert!(matches!(
+        store.update(keep_other_type),
+        Err(AppError::InvalidInput(_))
+    ));
+    let unknown_type = UpdateConnection {
+        auth_type: "agent".into(),
+        ..edit(&saved.id, CredentialChange::Forget)
+    };
+    assert!(matches!(
+        store.update(unknown_type),
+        Err(AppError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn edit_can_forget_or_replace_credentials() {
+    let (_directory, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    let forgotten = store
+        .update(edit(&saved.id, CredentialChange::Forget))
+        .unwrap();
+    assert!(!forgotten.has_credentials);
+    assert!(matches!(
+        store.connect_params(&saved.id, None, 80, 24),
+        Err(AppError::CredentialsRequired)
+    ));
+    // Keep without stored credentials stays without credentials.
+    assert!(
+        !store
+            .update(edit(&saved.id, CredentialChange::Keep))
+            .unwrap()
+            .has_credentials
+    );
+    let replaced = store
+        .update(edit(
+            &saved.id,
+            CredentialChange::Replace {
+                auth: AuthMethod::Password {
+                    password: "rotated-secret".into(),
+                },
+            },
+        ))
+        .unwrap();
+    assert!(replaced.has_credentials);
+    assert_eq!(
+        stored_password(&store, &saved.id).as_deref(),
+        Some("rotated-secret")
+    );
+}
+
+#[test]
+fn edit_unknown_profile_and_invalid_fields_fail() {
+    let (_directory, store) = fixture();
+    assert!(matches!(
+        store.update(edit("missing", CredentialChange::Keep)),
+        Err(AppError::SavedConnectionNotFound)
+    ));
+    let saved = store.save(request(true)).unwrap();
+    let bad_name = UpdateConnection {
+        name: " ".into(),
+        ..edit(&saved.id, CredentialChange::Keep)
+    };
+    assert!(matches!(
+        store.update(bad_name),
+        Err(AppError::InvalidInput(_))
+    ));
+    let bad_host = UpdateConnection {
+        host: "bad host".into(),
+        ..edit(&saved.id, CredentialChange::Keep)
+    };
+    assert!(matches!(
+        store.update(bad_host),
+        Err(AppError::InvalidInput(_))
+    ));
+}

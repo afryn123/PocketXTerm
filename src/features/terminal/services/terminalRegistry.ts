@@ -296,15 +296,22 @@ function startLocalReader(key: string, id: string) {
 }
 
 let recovering: Promise<number> | null = null;
+/**
+ * Reattaches live backend sessions. Resolves to the number of sessions that
+ * were missing from the UI (i.e. restored after the WebView was recreated);
+ * sessions the UI already shows are only re-attached and not counted.
+ */
 export function recoverSessions(): Promise<number> {
   if (recovering) return recovering;
   recovering = (async () => {
     const remote = await ssh.list();
     const local = await localShell.list().then((r) => r.sessions.filter((s) => s.running).map((s) => ({ ...s, host: "This device", port: 0, username: "local", kind: "local" as const }))).catch(() => []);
     const live = [...remote, ...local];
+    let restored = 0;
     for (const session of live) {
       const existing = useSessions.getState().sessions.find((s) => s.sessionId === session.id);
       if (!existing) {
+        restored += 1;
         await openSession({ title: "kind" in session ? "Local terminal" : session.host, resume: session });
       } else {
         const entry = entries.get(existing.key); if (!entry) continue;
@@ -318,7 +325,7 @@ export function recoverSessions(): Promise<number> {
         }
       }
     }
-    return live.length;
+    return restored;
   })().finally(() => { recovering = null; });
   return recovering;
 }

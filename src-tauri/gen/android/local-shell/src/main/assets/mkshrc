@@ -6,6 +6,7 @@
 
 set -U 2>/dev/null          # UTF-8 line editing (prompt uses box characters)
 set -o emacs 2>/dev/null
+export EDITOR=nano VISUAL=nano
 HISTFILE=$HOME/.mksh_history
 HISTSIZE=5000
 export SHELL=/system/bin/sh
@@ -154,11 +155,16 @@ function pxhelp {
 	print -r -- "  .., ...     go up one or two directories"
 	print -r -- "  md DIR      mkdir -p"
 	print -r -- "  cls         clear the screen"
+	print -r -- "${b}Tools$r"
+	print -r -- "  nano FILE            edit a file (^O save, ^X exit)"
+	print -r -- "  ssh user@host        connect to a server (keys in ~/.ssh)"
+	print -r -- "  scp SRC user@host:DST  copy files over SSH"
+	print -r -- "  ssh-keygen -t ed25519  create a key pair"
 	print -r -- "${b}Customize$r ${g}(edit ~/.mkshrc, then open a new session)$r"
 	print -r -- "  PX_PROMPT=minimal    one-line prompt"
 	print -r -- "  PX_NO_BANNER=1       hide the welcome banner"
 	print -r -- "  PS1='...'            your own prompt"
-	print -r -- "${g}This is Android's built-in shell: there is no apt, bash or root.$r"
+	print -r -- "${g}This is Android's built-in shell plus the tools above: there is no apt, bash or root.$r"
 }
 
 [[ -r $HOME/.mkshrc ]] && . "$HOME/.mkshrc"
