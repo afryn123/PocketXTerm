@@ -27,20 +27,22 @@ Working in Phase 0:
 
 ## Install the beta (Android)
 
-Ready-made APKs are in [`beta-app/`](beta-app/README.md):
+Download the APKs from the **Assets** section of the latest release:
+**[github.com/afryn123/PocketXTerm/releases/latest](https://github.com/afryn123/PocketXTerm/releases/latest)**
 
 | APK | What it is | Required? |
 |---|---|---|
-| `PocketXterm-0.1.0-beta-arm64.apk` | The app: SSH, SFTP, saved sessions, uploads | Yes |
-| `PocketXterm-LocalShell-0.1.0-beta.apk` | Companion that runs the local terminal | Only for the local terminal |
+| `PocketXterm-<version>-arm64.apk` | The app: SSH, SFTP, saved sessions, uploads | Yes |
+| `PocketXterm-LocalShell-<version>.apk` | Companion that runs the local terminal | Only for the local terminal |
 
 Requires an **arm64** Android phone (almost every phone since ~2017),
 Android 7.0 or newer.
 
 **Option A — on the phone**
 
-1. Copy the APK(s) to the phone (USB, cloud drive, chat to yourself…).
-2. Open each file from a file manager.
+1. Open the release page on the phone and download the APK(s), or download
+   them on a computer and copy them to the phone.
+2. Open each file from the browser's downloads or a file manager.
 3. If asked, allow *Install unknown apps* for that file manager, then tap
    **Install**.
 4. Open **PocketXterm** from the launcher. The Local Shell companion has no
@@ -49,25 +51,25 @@ Android 7.0 or newer.
 **Option B — from a computer with adb** (USB debugging enabled)
 
 ```powershell
-adb install -r beta-app\PocketXterm-0.1.0-beta-arm64.apk
-adb install -r beta-app\PocketXterm-LocalShell-0.1.0-beta.apk   # optional
+# in the folder where you downloaded the release assets
+adb install -r PocketXterm-<version>-arm64.apk
+adb install -r PocketXterm-LocalShell-<version>.apk   # optional
 ```
 
 `-r` updates an existing installation and keeps its data.
 
 **Good to know**
 
-- Always install the two APKs from the **same** `beta-app/` folder. The app
-  only talks to a companion signed with the same certificate; otherwise the
-  local terminal shows *"Local shell unavailable. Install the matching Local
-  Shell companion APK."*
+- Always install the two APKs from the **same release**. The app only talks
+  to a companion signed with the same certificate; otherwise the local
+  terminal shows *"Local shell unavailable. Install the matching Local Shell
+  companion APK."*
 - Without the companion everything except the local terminal works.
 - If Android reports a signature conflict while updating, do **not** uninstall
   to work around it: uninstalling deletes saved sessions and credentials.
-  Install a build signed with the same key instead (see
-  [beta-app/README.md](beta-app/README.md)).
+  Install a build signed with the same key instead.
 - Beta builds are signed with a development key and are not Play Store
-  releases. Checksums are in [beta-app/README.md](beta-app/README.md).
+  releases.
 
 **Uninstall**: remove *PocketXterm* like any app; remove the companion from
 Settings → Apps → *PocketXTerm Local Shell*, or with
