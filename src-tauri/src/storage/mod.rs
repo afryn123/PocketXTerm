@@ -28,6 +28,8 @@ use crypto::Protector;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveConnection {
+    #[serde(default)]
+    pub transport: crate::transport::TransportMode,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -50,6 +52,8 @@ pub enum CredentialChange {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateConnection {
+    #[serde(default)]
+    pub transport: crate::transport::TransportMode,
     pub id: String,
     pub name: String,
     pub host: String,
@@ -62,6 +66,8 @@ pub struct UpdateConnection {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredConnection {
+    #[serde(default)]
+    pub transport: crate::transport::TransportMode,
     name: String,
     host: String,
     port: u16,
@@ -73,6 +79,8 @@ struct StoredConnection {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedConnection {
+    #[serde(default)]
+    pub transport: crate::transport::TransportMode,
     pub id: String,
     pub name: String,
     pub host: String,
@@ -140,6 +148,9 @@ impl SavedStore {
             CREATE TABLE IF NOT EXISTS trusted_hosts (
                 id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS cloudflare_tokens (
+                id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS transfer_jobs (
                 id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL, updated_at INTEGER NOT NULL,
                 needs_cleanup INTEGER NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0
@@ -171,6 +182,76 @@ impl SavedStore {
     fn encode<T: Serialize>(&self, context: &str, data: &T) -> AppResult<Vec<u8>> {
         let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|_| AppError::Storage)?);
         self.protector.seal(context, &plain)
+    }
+
+    pub fn save_access<T: Serialize>(
+        &self,
+        host: &str,
+        value: &T,
+        current: impl FnOnce() -> bool,
+    ) -> AppResult<()> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        if !current() {
+            return Err(AppError::Cancelled);
+        }
+        let id = host_id(host, 443);
+        let payload = self.encode(&format!("cloudflare:{id}"), value)?;
+        let db = self.database()?;
+        db.execute("INSERT INTO cloudflare_tokens (id,payload,updated_at) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at", params![id,payload,now()]).map_err(|_| AppError::Storage)?;
+        db.execute("DELETE FROM cloudflare_tokens WHERE id NOT IN (SELECT id FROM cloudflare_tokens ORDER BY updated_at DESC,rowid DESC LIMIT 16)", []).map_err(|_| AppError::Storage)?;
+        Ok(())
+    }
+    pub fn load_access<T: serde::de::DeserializeOwned>(&self, host: &str) -> AppResult<Option<T>> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        let id = host_id(host, 443);
+        let payload: Option<Vec<u8>> = self
+            .database()?
+            .query_row(
+                "SELECT payload FROM cloudflare_tokens WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| AppError::Storage)?;
+        payload
+            .map(|p| self.decode(&format!("cloudflare:{id}"), &p))
+            .transpose()
+    }
+    pub fn delete_access(&self, host: &str) -> AppResult<()> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        self.database()?
+            .execute(
+                "DELETE FROM cloudflare_tokens WHERE id=?1",
+                [host_id(host, 443)],
+            )
+            .map_err(|_| AppError::Storage)?;
+        Ok(())
+    }
+
+    pub fn delete_access_if<T: serde::de::DeserializeOwned>(
+        &self,
+        host: &str,
+        matches: impl FnOnce(&T) -> bool,
+    ) -> AppResult<()> {
+        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        let id = host_id(host, 443);
+        let db = self.database()?;
+        let payload: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT payload FROM cloudflare_tokens WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| AppError::Storage)?;
+        if let Some(payload) = payload {
+            let record: T = self.decode(&format!("cloudflare:{id}"), &payload)?;
+            if matches(&record) {
+                db.execute("DELETE FROM cloudflare_tokens WHERE id=?1", [id])
+                    .map_err(|_| AppError::Storage)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn save_transfer<T: Serialize>(
@@ -225,6 +306,7 @@ impl SavedStore {
             request.port,
             &request.username,
             auth_type,
+            request.transport,
         )?;
         let connection = ConnectParams {
             host: profile.host.clone(),
@@ -236,6 +318,7 @@ impl SavedStore {
             timeout_secs: None,
             keepalive_secs: None,
             term: None,
+            transport: profile.transport,
         };
         let id = uuid::Uuid::new_v4().to_string();
         let payload = self.encode(&format!("profile:{id}"), &profile)?;
@@ -263,13 +346,14 @@ impl SavedStore {
             username,
             auth_type,
             credentials: change,
+            transport,
         } = request;
         if auth_type != "password" && auth_type != "privateKey" {
             return Err(AppError::InvalidInput(
                 "authentication type is not valid".into(),
             ));
         }
-        let profile = validated_profile(&name, &host, port, &username, auth_type)?;
+        let profile = validated_profile(&name, &host, port, &username, auth_type, transport)?;
 
         let mut db = self.database()?;
         let transaction = db
@@ -306,7 +390,7 @@ impl SavedStore {
                 Some(blob) => {
                     if !previous.same_target(&profile) || previous.auth_type != profile.auth_type {
                         return Err(AppError::InvalidInput(
-                            "enter the credentials again after changing the host, port, username or authentication type".into(),
+                            "enter the credentials again after changing the connection route, host, port, username or authentication type".into(),
                         ));
                     }
                     Some(blob)
@@ -385,6 +469,7 @@ impl SavedStore {
             timeout_secs: Some(20),
             keepalive_secs: Some(30),
             term: None,
+            transport: profile.transport,
         };
         params.validate()?;
         Ok(params)
@@ -473,6 +558,7 @@ fn validated_profile(
     port: u16,
     username: &str,
     auth_type: String,
+    transport: crate::transport::TransportMode,
 ) -> AppResult<StoredConnection> {
     let name = name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -481,6 +567,7 @@ fn validated_profile(
         ));
     }
     let profile = StoredConnection {
+        transport,
         name,
         host: host.trim().to_owned(),
         port,
@@ -501,6 +588,7 @@ fn validated_profile(
         timeout_secs: None,
         keepalive_secs: None,
         term: None,
+        transport: profile.transport,
     }
     .validate()?;
     Ok(profile)
@@ -534,7 +622,8 @@ fn auth_type_of(auth: &AuthMethod) -> AppResult<&'static str> {
 impl StoredConnection {
     /// Same server and account (host compared like trusted host keys).
     fn same_target(&self, other: &StoredConnection) -> bool {
-        host_id(&self.host, self.port) == host_id(&other.host, other.port)
+        self.transport == other.transport
+            && host_id(&self.host, self.port) == host_id(&other.host, other.port)
             && self.username == other.username
     }
 
@@ -547,6 +636,7 @@ impl StoredConnection {
     ) -> SavedConnection {
         SavedConnection {
             id,
+            transport: self.transport,
             name: self.name.clone(),
             host: self.host.clone(),
             port: self.port,

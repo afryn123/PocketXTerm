@@ -1,5 +1,6 @@
 //! russh client handler, connection and authentication.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,8 @@ impl std::fmt::Debug for AuthMethod {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectParams {
+    #[serde(default)]
+    pub transport: crate::transport::TransportMode,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -74,6 +77,9 @@ pub struct ConnectParams {
 
 impl ConnectParams {
     pub fn validate(&self) -> AppResult<()> {
+        if self.transport == crate::transport::TransportMode::CloudflareAccess {
+            crate::cloudflare::validate_hostname(&self.host)?;
+        }
         let host = self.host.trim();
         if host.is_empty()
             || host.len() > 253
@@ -123,13 +129,30 @@ impl ConnectParams {
 #[derive(Default)]
 pub struct HostKeyPrompt {
     responder: Mutex<Option<oneshot::Sender<bool>>>,
+    cancelled: AtomicBool,
+    network: tokio_util::sync::CancellationToken,
 }
 
 impl HostKeyPrompt {
     fn arm(&self) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
-        *self.responder.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        let mut responder = self.responder.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::Acquire) {
+            let _ = tx.send(false);
+        } else {
+            *responder = Some(tx);
+        }
         rx
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.network.cancel();
+        self.respond(false);
+    }
+
+    pub fn cleanup(self: &Arc<Self>) -> ConnectionCleanup {
+        ConnectionCleanup(self.clone())
     }
 
     /// Returns false when no prompt is pending.
@@ -146,8 +169,16 @@ impl HostKeyPrompt {
     }
 }
 
+pub struct ConnectionCleanup(Arc<HostKeyPrompt>);
+impl Drop for ConnectionCleanup {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 pub struct ClientHandler {
     host: String,
+    trust_host: String,
     port: u16,
     known_hosts: Arc<KnownHosts>,
     prompt: Arc<HostKeyPrompt>,
@@ -162,12 +193,18 @@ impl client::Handler for ClientHandler {
         server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let presented = HostKeyInfo::from_server_key(server_key);
-        let (known_hosts, host, port) =
-            (Arc::clone(&self.known_hosts), self.host.clone(), self.port);
+        let (known_hosts, host, port) = (
+            Arc::clone(&self.known_hosts),
+            self.trust_host.clone(),
+            self.port,
+        );
         let stored = tokio::task::spawn_blocking(move || known_hosts.get(&host, port))
             .await
             .map_err(|_| host_storage_error())?
             .map_err(|_| host_storage_error())?;
+        if self.prompt.cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         match host_key::verify(stored.as_ref(), &presented) {
             Verdict::Trusted => Ok(true),
             Verdict::Mismatch { expected } => {
@@ -195,8 +232,11 @@ impl client::Handler for ClientHandler {
                     Ok(Ok(true))
                 );
                 if accepted {
-                    let (known_hosts, host, port) =
-                        (Arc::clone(&self.known_hosts), self.host.clone(), self.port);
+                    let (known_hosts, host, port) = (
+                        Arc::clone(&self.known_hosts),
+                        self.trust_host.clone(),
+                        self.port,
+                    );
                     tokio::task::spawn_blocking(move || known_hosts.trust(&host, port, presented))
                         .await
                         .map_err(|_| host_storage_error())?
@@ -232,6 +272,7 @@ pub async fn connect_and_authenticate(
     known_hosts: Arc<KnownHosts>,
     prompt: Arc<HostKeyPrompt>,
     events: EventSink,
+    interactive: bool,
 ) -> AppResult<client::Handle<ClientHandler>> {
     let config = Arc::new(client::Config {
         // Remote shells can legitimately be idle for a long time.
@@ -245,8 +286,10 @@ pub async fn connect_and_authenticate(
         ..Default::default()
     });
 
+    let network_cancel = prompt.network.child_token();
     let handler = ClientHandler {
         host: params.host.trim().to_owned(),
+        trust_host: crate::transport::trust_host(params.transport, &params.host),
         port: params.port,
         known_hosts,
         prompt,
@@ -256,7 +299,15 @@ pub async fn connect_and_authenticate(
     // The timeout covers TCP + key exchange but not the time the user spends
     // reading the host key prompt, which has its own limit.
     let timeout = Duration::from_secs(params.timeout_secs.unwrap_or(20).clamp(3, 120));
-    let dial = client::connect(config, (params.host_for_dial(), params.port), handler);
+    let socket = crate::transport::connect(
+        params.transport,
+        params.host_for_dial(),
+        params.port,
+        interactive,
+    )
+    .await?;
+    let socket = crate::transport::cancellable(socket, network_cancel);
+    let dial = client::connect_stream(config, socket, handler);
     let mut handle = match tokio::time::timeout(timeout + HOST_KEY_PROMPT_TIMEOUT, dial).await {
         Err(_) => return Err(AppError::Timeout),
         Ok(Err(russh::Error::UnknownKey)) => {
@@ -361,6 +412,7 @@ mod tests {
             cols: 80,
             rows: 24,
             term: None,
+            transport: crate::transport::TransportMode::Direct,
         }
     }
 
@@ -404,5 +456,16 @@ mod tests {
         assert!(prompt.respond(true));
         assert_eq!(rx.try_recv().ok(), Some(true));
         assert!(!prompt.respond(false), "prompt is single-use");
+    }
+
+    #[test]
+    fn cancelling_key_verification_releases_pending_and_future_waiters() {
+        let prompt = HostKeyPrompt::default();
+        let mut pending = prompt.arm();
+        prompt.cancel();
+        assert!(!pending.try_recv().unwrap());
+        let mut later = prompt.arm();
+        assert!(!later.try_recv().unwrap());
+        assert!(!prompt.respond(true));
     }
 }

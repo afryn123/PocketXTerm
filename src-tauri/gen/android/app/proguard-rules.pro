@@ -26,3 +26,4 @@
 -keep class com.pocketxterm.app.FileSourcePlugin { *; }
 -keep class com.pocketxterm.app.LocalShellPlugin { *; }
 -keep class com.pocketxterm.app.NativeBridge { *; }
+-keep class com.pocketxterm.app.CloudflarePlatformPlugin { *; }

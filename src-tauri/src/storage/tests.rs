@@ -11,6 +11,7 @@ fn fixture() -> (tempfile::TempDir, SavedStore) {
 
 fn request(remember_credentials: bool) -> SaveConnection {
     SaveConnection {
+        transport: crate::transport::TransportMode::Direct,
         name: "Production".into(),
         host: "private-host.example".into(),
         port: 2222,
@@ -202,6 +203,7 @@ fn query_parameters_cannot_delete_other_profiles() {
 
 fn edit(id: &str, credentials: CredentialChange) -> UpdateConnection {
     UpdateConnection {
+        transport: crate::transport::TransportMode::Direct,
         id: id.into(),
         name: "Production".into(),
         host: "private-host.example".into(),
@@ -245,14 +247,17 @@ fn edit_cannot_redirect_remembered_credentials_to_another_target() {
     let saved = store.save(request(true)).unwrap();
     for change in [
         UpdateConnection {
+            transport: crate::transport::TransportMode::Direct,
             host: "attacker.example".into(),
             ..edit(&saved.id, CredentialChange::Keep)
         },
         UpdateConnection {
+            transport: crate::transport::TransportMode::Direct,
             port: 22,
             ..edit(&saved.id, CredentialChange::Keep)
         },
         UpdateConnection {
+            transport: crate::transport::TransportMode::Direct,
             username: "root".into(),
             ..edit(&saved.id, CredentialChange::Keep)
         },
@@ -393,4 +398,86 @@ fn edit_unknown_profile_and_invalid_fields_fail() {
         store.update(bad_host),
         Err(AppError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn route_changes_require_new_credentials_and_legacy_profiles_default_to_direct() {
+    let (_dir, store) = fixture();
+    let saved = store.save(request(true)).unwrap();
+    let mut change = edit(&saved.id, CredentialChange::Keep);
+    change.transport = crate::transport::TransportMode::CloudflareAccess;
+    assert!(matches!(
+        store.update(change),
+        Err(AppError::InvalidInput(_))
+    ));
+    let db = store.database().unwrap();
+    let blob: Vec<u8> = db
+        .query_row(
+            "SELECT payload FROM saved_connections WHERE id=?1",
+            [&saved.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut old: serde_json::Value = store
+        .decode(&format!("profile:{}", saved.id), &blob)
+        .unwrap();
+    old.as_object_mut().unwrap().remove("transport");
+    db.execute(
+        "UPDATE saved_connections SET payload=?1 WHERE id=?2",
+        params![
+            store
+                .encode(&format!("profile:{}", saved.id), &old)
+                .unwrap(),
+            saved.id
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .connect_params(&saved.id, None, 80, 24)
+            .unwrap()
+            .transport,
+        crate::transport::TransportMode::Direct
+    );
+}
+
+#[test]
+fn access_tokens_are_encrypted_bound_to_host_and_cannot_be_resurrected_after_forget() {
+    let (directory, store) = fixture();
+    let value = serde_json::json!({"jwt":"DUMMY_ACCESS_SECRET_12345"});
+    assert!(matches!(
+        store.save_access("one.example.com", &value, || false),
+        Err(AppError::Cancelled)
+    ));
+    store
+        .save_access("one.example.com", &value, || true)
+        .unwrap();
+    assert_eq!(
+        store
+            .load_access::<serde_json::Value>("one.example.com")
+            .unwrap()
+            .unwrap(),
+        value
+    );
+    assert!(!contains(
+        &std::fs::read(directory.path().join("connections.sqlite3")).unwrap(),
+        "DUMMY_ACCESS_SECRET_12345"
+    ));
+    let db = store.database().unwrap();
+    let source = host_id("one.example.com", 443);
+    let other = host_id("other.example.com", 443);
+    db.execute("INSERT INTO cloudflare_tokens(id,payload,updated_at) SELECT ?1,payload,updated_at FROM cloudflare_tokens WHERE id=?2",params![other,source]).unwrap();
+    assert!(matches!(
+        store.load_access::<serde_json::Value>("other.example.com"),
+        Err(AppError::Storage)
+    ));
+    store.delete_access("one.example.com").unwrap();
+    assert!(matches!(
+        store.save_access("one.example.com", &value, || false),
+        Err(AppError::Cancelled)
+    ));
+    assert!(store
+        .load_access::<serde_json::Value>("one.example.com")
+        .unwrap()
+        .is_none());
 }

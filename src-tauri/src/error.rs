@@ -3,6 +3,10 @@ use serde::Serialize;
 /// Errors returned to the frontend. Messages must never contain secrets.
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error("Cloudflare: {0}")]
+    Cloudflare(String),
+    #[error("Cloudflare sign-in required; open the app to sign in")]
+    CloudflareLoginRequired,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("session not found")]
@@ -36,6 +40,8 @@ pub enum AppError {
 impl AppError {
     fn kind(&self) -> &'static str {
         match self {
+            AppError::Cloudflare(_) => "cloudflare",
+            AppError::CloudflareLoginRequired => "cloudflareLoginRequired",
             AppError::InvalidInput(_) => "invalidInput",
             AppError::SessionNotFound => "sessionNotFound",
             AppError::Connection(_) => "connection",

@@ -82,7 +82,7 @@ class BackgroundService : Service() {
                 childNotifications.clear(); childNotifications.addAll(seen)
                 notifications.notify(MAIN, base("PocketXTerm is running", "$sessions sessions · $active transfers")
                     .addAction(0, "Stop all", action(STOP, 2)).build())
-                idleTicks = if (sessions + active == 0) idleTicks + 1 else 0
+                idleTicks = if (sessions + active + state.optInt("auth", 0) == 0) idleTicks + 1 else 0
                 if (idleTicks >= 2) {
                     stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
                     NativeBridge.finishIdle(explicitExit)

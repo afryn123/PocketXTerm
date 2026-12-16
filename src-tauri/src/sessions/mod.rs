@@ -72,6 +72,17 @@ impl SessionIo {
 
     fn event(&self, event: SessionEvent) {
         let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        // A cancelled SSH handshake can finish its callback after its owner
+        // has closed. Never let that callback reopen a finished UI session.
+        if matches!(
+            &ui.state,
+            SessionEvent::State {
+                state: ConnectionState::Closed | ConnectionState::Failed,
+                ..
+            }
+        ) {
+            return;
+        }
         match &event {
             SessionEvent::State { state, .. } => {
                 ui.state = event.clone();
@@ -129,9 +140,10 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, SessionHandle>>,
 }
 
-struct SessionCleanup(Arc<SessionManager>, String);
+struct SessionCleanup(Arc<SessionManager>, String, Arc<HostKeyPrompt>);
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
+        self.2.cancel();
         self.0.remove(&self.1);
     }
 }
@@ -247,7 +259,7 @@ impl SessionManager {
         let manager = Arc::clone(self);
         let task_id = id.clone();
         tauri::async_runtime::spawn(async move {
-            let cleanup = SessionCleanup(manager, task_id);
+            let cleanup = SessionCleanup(manager, task_id, prompt.clone());
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(PumpExit::Local),
@@ -306,6 +318,7 @@ impl SessionManager {
         // Cancellation also interrupts a blocked network write, without waiting
         // for an input queue slot. The task owns final registry removal.
         self.with(id, |s| {
+            s.prompt.cancel();
             let _ = s.input.try_send(SessionInput::Close);
             s.cancel.cancel();
         })
@@ -328,7 +341,7 @@ async fn run_session(
     let (mut cols, mut rows) = (params.cols, params.rows);
     let handle = {
         let connecting =
-            client::connect_and_authenticate(&params, known_hosts, prompt, events.clone());
+            client::connect_and_authenticate(&params, known_hosts, prompt, events.clone(), true);
         tokio::pin!(connecting);
         loop {
             tokio::select! {
@@ -356,4 +369,37 @@ async fn run_session(
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_handshake_cannot_reopen_finished_session() {
+        for state in [ConnectionState::Closed, ConnectionState::Failed] {
+            let io = SessionIo {
+                flow: Arc::new(FlowControl::default()),
+                ui: Mutex::new(UiState {
+                    history: VecDeque::new(),
+                    attached: Some((
+                        EventSink::new(|_| panic!("late event escaped")),
+                        Arc::new(|_| true),
+                    )),
+                    state: SessionEvent::State {
+                        state,
+                        message: None,
+                    },
+                    prompt: None,
+                }),
+            };
+            io.event(SessionEvent::State {
+                state: ConnectionState::Connecting,
+                message: None,
+            });
+            assert!(
+                matches!(&io.ui.lock().unwrap().state, SessionEvent::State { state: actual, .. } if *actual == state)
+            );
+        }
+    }
 }

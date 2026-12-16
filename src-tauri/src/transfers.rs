@@ -576,6 +576,8 @@ async fn execute(
     let semaphore = LIMIT.get_or_init(|| Arc::new(Semaphore::new(2))).clone();
     let mut ssh = None;
     let mut sftp = None;
+    let connection_prompt = Arc::new(HostKeyPrompt::default());
+    let _connection_cleanup = connection_prompt.cleanup();
     let result = async {
         let _permit = tokio::select! { biased; _ = job.cancel.cancelled() => return Err(AppError::Cancelled), permit = semaphore.acquire_owned() => permit.map_err(|_| AppError::SessionClosed)? };
         // The OS job/service must own the work before any network IO starts.
@@ -588,12 +590,12 @@ async fn execute(
         job.phase("Loading saved connection");
         let store = job.store.clone();
         let params = tokio::task::spawn_blocking(move || store.connect_params(&request.profile_id, request.auth, 80, 24)).await.map_err(|_| AppError::Storage)??;
-        let host = params.host.clone(); let port = params.port; let known = known_hosts.clone();
+        let host = crate::transport::trust_host(params.transport, &params.host); let port = params.port; let known = known_hosts.clone();
         if tokio::task::spawn_blocking(move || known.get(&host, port)).await.map_err(|_| AppError::Storage)??.is_none() {
             return Err(AppError::HostKeyRejected("connect to this saved session once to verify its host key before transferring".into()));
         }
         job.phase("Authenticating SFTP connection");
-        let handle = app_step(&job.cancel, client::connect_and_authenticate(&params, known_hosts, Arc::new(HostKeyPrompt::default()), EventSink::new(|_| {}))).await?;
+        let handle = app_step(&job.cancel, client::connect_and_authenticate(&params, known_hosts, connection_prompt.clone(), EventSink::new(|_| {}), false)).await?;
         drop(params.auth);
         ssh = Some(handle);
         job.phase("Opening SFTP subsystem");
@@ -702,6 +704,10 @@ async fn execute(
                 s.state = "cancelled".into();
                 s.message = Some("Transfer cancelled. Completed files were kept.".into());
             }
+            Err(AppError::CloudflareLoginRequired) => {
+                s.state = "needsLogin".into();
+                s.message = Some("Cloudflare sign-in required. Open the app to sign in, then choose the source again to retry this upload.".into());
+            }
             Err(error) => {
                 s.state = "failed".into();
                 s.message = Some(format!(
@@ -714,6 +720,9 @@ async fn execute(
     let _ = job.persist().await;
     job.update(|s| s.finalized = true);
     let _ = job.persist().await;
+    if job.snapshot().state == "needsLogin" {
+        crate::cloudflare::notify_login_required().await;
+    }
 }
 
 #[cfg(test)]
