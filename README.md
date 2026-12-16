@@ -25,6 +25,55 @@ Working in Phase 0:
   credential protection (Android Keystore; Windows DPAPI for development)
 - Terminal resizing, bounded output buffering with backpressure
 
+## Install the beta (Android)
+
+Ready-made APKs are in [`beta-app/`](beta-app/README.md):
+
+| APK | What it is | Required? |
+|---|---|---|
+| `PocketXterm-0.1.0-beta-arm64.apk` | The app: SSH, SFTP, saved sessions, uploads | Yes |
+| `PocketXterm-LocalShell-0.1.0-beta.apk` | Companion that runs the local terminal | Only for the local terminal |
+
+Requires an **arm64** Android phone (almost every phone since ~2017),
+Android 7.0 or newer.
+
+**Option A — on the phone**
+
+1. Copy the APK(s) to the phone (USB, cloud drive, chat to yourself…).
+2. Open each file from a file manager.
+3. If asked, allow *Install unknown apps* for that file manager, then tap
+   **Install**.
+4. Open **PocketXterm** from the launcher. The Local Shell companion has no
+   icon of its own; it is used from inside PocketXterm.
+
+**Option B — from a computer with adb** (USB debugging enabled)
+
+```powershell
+adb install -r beta-app\PocketXterm-0.1.0-beta-arm64.apk
+adb install -r beta-app\PocketXterm-LocalShell-0.1.0-beta.apk   # optional
+```
+
+`-r` updates an existing installation and keeps its data.
+
+**Good to know**
+
+- Always install the two APKs from the **same** `beta-app/` folder. The app
+  only talks to a companion signed with the same certificate; otherwise the
+  local terminal shows *"Local shell unavailable. Install the matching Local
+  Shell companion APK."*
+- Without the companion everything except the local terminal works.
+- If Android reports a signature conflict while updating, do **not** uninstall
+  to work around it: uninstalling deletes saved sessions and credentials.
+  Install a build signed with the same key instead (see
+  [beta-app/README.md](beta-app/README.md)).
+- Beta builds are signed with a development key and are not Play Store
+  releases. Checksums are in [beta-app/README.md](beta-app/README.md).
+
+**Uninstall**: remove *PocketXterm* like any app; remove the companion from
+Settings → Apps → *PocketXTerm Local Shell*, or with
+`adb uninstall com.pocketxterm.app` / `adb uninstall com.pocketxterm.local`.
+This permanently deletes each app's private data (see the end of this file).
+
 ## Stack
 
 Tauri 2 · Rust (Tokio, russh) · React 19 · TypeScript · Vite · Tailwind CSS 4 ·
