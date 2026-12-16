@@ -484,11 +484,27 @@ pub async fn cloudflare_login(host: String, remember: bool) -> AppResult<()> {
         Ok(())
     };
     let outcome = tokio::select! { biased; _ = cancel.cancelled() => Err(AppError::Cancelled), result = tokio::time::timeout(Duration::from_secs(200), result) => result.unwrap_or(Err(AppError::Timeout)) };
-    if let Err(error) = &outcome {
-        entry.state().error = Some(error.to_string());
+    let outcome = outcome.map_err(|error| match error {
+        AppError::Cancelled => AppError::Cloudflare("sign-in was cancelled".into()),
+        other => other,
+    });
+    match &outcome {
+        Err(error) => entry.state().error = Some(error.to_string()),
+        // Android does not let a background app bring itself to the front, so
+        // offer a notification that returns to the waiting terminal.
+        Ok(()) => notify_signed_in().await,
     }
     entry.notify();
     outcome
+}
+
+async fn notify_signed_in() {
+    #[cfg(target_os = "android")]
+    if let Some(platform) = PLATFORM.get() {
+        let _ = platform
+            .run_mobile_plugin_async::<serde_json::Value>("signedIn", ())
+            .await;
+    }
 }
 
 fn stop_login(entry: &Arc<Entry>, forget: bool) {

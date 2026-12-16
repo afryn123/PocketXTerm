@@ -45,6 +45,21 @@ class CloudflarePlatformPlugin(activity: Activity) : Plugin(AppPluginActivity(ac
             invoke.resolve(JSObject())
         } catch (_: Exception) { invoke.reject("Sign-in notification could not be displayed") }
     }
+    @Command fun signedIn(invoke: Invoke) {
+        if (invoke.isContextual) { invoke.reject("Cloudflare platform commands are native-only"); return }
+        try {
+            val channel = "pocketxterm.cloudflare.done.v1"
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel(channel, "Cloudflare sign-in complete", NotificationManager.IMPORTANCE_HIGH))
+            val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            val open = PendingIntent.getActivity(context, 4104, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            manager.notify(4104, NotificationCompat.Builder(context, channel).setSmallIcon(R.drawable.ic_terminal_notification)
+                .setContentTitle("Cloudflare sign-in complete").setContentText("Tap to return to your terminal.")
+                .setPriority(NotificationCompat.PRIORITY_HIGH).setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setAutoCancel(true).setTimeoutAfter(120_000).setContentIntent(open).build())
+            invoke.resolve(JSObject())
+        } catch (_: Exception) { invoke.reject("Sign-in notification could not be displayed") }
+    }
     @Command fun browser(invoke: Invoke) = launch(invoke) { current ->
         val uri = Uri.parse(invoke.getArgs().getString("url"))
         require(uri.scheme == "https" && uri.host != null && uri.userInfo == null && uri.port == -1 && uri.path == "/cdn-cgi/access/cli")
