@@ -1,6 +1,7 @@
 //! Central registry of live SSH sessions. Each session is owned by one task;
 //! the manager only keeps the handles needed to talk to that task.
 
+use crate::sync::LockExt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +61,7 @@ struct SessionIo {
 
 impl SessionIo {
     fn output(&self, bytes: Vec<u8>) {
-        let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ui = self.ui.locked();
         ui.history.extend(bytes.iter().copied());
         let extra = ui.history.len().saturating_sub(HISTORY_BYTES);
         ui.history.drain(..extra);
@@ -71,7 +72,18 @@ impl SessionIo {
     }
 
     fn event(&self, event: SessionEvent) {
-        let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ui = self.ui.locked();
+        // A cancelled SSH handshake can finish its callback after its owner
+        // has closed. Never let that callback reopen a finished UI session.
+        if matches!(
+            &ui.state,
+            SessionEvent::State {
+                state: ConnectionState::Closed | ConnectionState::Failed,
+                ..
+            }
+        ) {
+            return;
+        }
         match &event {
             SessionEvent::State { state, .. } => {
                 ui.state = event.clone();
@@ -93,12 +105,12 @@ impl SessionIo {
     }
 
     fn detach(&self) {
-        self.ui.lock().unwrap_or_else(|p| p.into_inner()).attached = None;
+        self.ui.locked().attached = None;
         self.flow.reset();
     }
 
     fn attach(&self, events: EventSink, output: OutputSink) {
-        let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ui = self.ui.locked();
         self.flow.reset();
         events.send(ui.state.clone());
         if let Some(prompt) = &ui.prompt {
@@ -129,9 +141,10 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, SessionHandle>>,
 }
 
-struct SessionCleanup(Arc<SessionManager>, String);
+struct SessionCleanup(Arc<SessionManager>, String, Arc<HostKeyPrompt>);
 impl Drop for SessionCleanup {
     fn drop(&mut self) {
+        self.2.cancel();
         self.0.remove(&self.1);
     }
 }
@@ -139,20 +152,14 @@ impl Drop for SessionCleanup {
 impl SessionManager {
     pub fn summaries(&self) -> Vec<SessionSummary> {
         self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .locked()
             .values()
             .map(|s| s.summary.clone())
             .collect()
     }
 
     pub fn detach_all(&self) {
-        for session in self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-        {
+        for session in self.sessions.locked().values() {
             session.io.detach();
         }
     }
@@ -173,22 +180,16 @@ impl SessionManager {
         }
     }
     fn with<T>(&self, id: &str, f: impl FnOnce(&SessionHandle) -> T) -> AppResult<T> {
-        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let sessions = self.sessions.locked();
         sessions.get(id).map(f).ok_or(AppError::SessionNotFound)
     }
 
     fn remove(&self, id: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
+        self.sessions.locked().remove(id);
     }
 
     pub fn count(&self) -> usize {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len()
+        self.sessions.locked().len()
     }
 
     /// Registers a session and spawns its task. Returns the session id at
@@ -218,7 +219,7 @@ impl SessionManager {
                 prompt: None,
             }),
         });
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sessions = self.sessions.locked();
         if sessions.len() >= MAX_SESSIONS {
             return Err(AppError::InvalidInput(
                 "close a session before opening another (maximum 8)".into(),
@@ -247,7 +248,7 @@ impl SessionManager {
         let manager = Arc::clone(self);
         let task_id = id.clone();
         tauri::async_runtime::spawn(async move {
-            let cleanup = SessionCleanup(manager, task_id);
+            let cleanup = SessionCleanup(manager, task_id, prompt.clone());
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Ok(PumpExit::Local),
@@ -306,6 +307,7 @@ impl SessionManager {
         // Cancellation also interrupts a blocked network write, without waiting
         // for an input queue slot. The task owns final registry removal.
         self.with(id, |s| {
+            s.prompt.cancel();
             let _ = s.input.try_send(SessionInput::Close);
             s.cancel.cancel();
         })
@@ -328,7 +330,7 @@ async fn run_session(
     let (mut cols, mut rows) = (params.cols, params.rows);
     let handle = {
         let connecting =
-            client::connect_and_authenticate(&params, known_hosts, prompt, events.clone());
+            client::connect_and_authenticate(&params, known_hosts, prompt, events.clone(), true);
         tokio::pin!(connecting);
         loop {
             tokio::select! {
@@ -356,4 +358,37 @@ async fn run_session(
         .disconnect(russh::Disconnect::ByApplication, "", "en")
         .await;
     exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_handshake_cannot_reopen_finished_session() {
+        for state in [ConnectionState::Closed, ConnectionState::Failed] {
+            let io = SessionIo {
+                flow: Arc::new(FlowControl::default()),
+                ui: Mutex::new(UiState {
+                    history: VecDeque::new(),
+                    attached: Some((
+                        EventSink::new(|_| panic!("late event escaped")),
+                        Arc::new(|_| true),
+                    )),
+                    state: SessionEvent::State {
+                        state,
+                        message: None,
+                    },
+                    prompt: None,
+                }),
+            };
+            io.event(SessionEvent::State {
+                state: ConnectionState::Connecting,
+                message: None,
+            });
+            assert!(
+                matches!(&io.ui.lock().unwrap().state, SessionEvent::State { state: actual, .. } if *actual == state)
+            );
+        }
+    }
 }

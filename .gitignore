@@ -1,6 +1,7 @@
 node_modules/
 dist/
 src-tauri/target/
+afr/target/
 src-tauri/gen/schemas/
 src-tauri/gen/android/app/build/
 src-tauri/gen/android/local-shell/build/

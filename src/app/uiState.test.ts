@@ -16,7 +16,7 @@ beforeEach(() => {
   (globalThis as { window?: unknown }).window = { sessionStorage: storage };
 });
 
-const draft: ConnectDraft = { host: "server.example", port: "2222", username: "deploy", authType: "password", save: true, name: "Prod", rememberCredentials: false };
+const draft: ConnectDraft = { transport: "direct", host: "server.example", port: "2222", username: "deploy", authType: "password", save: true, name: "Prod", rememberCredentials: false };
 
 describe("connect draft", () => {
   it("round-trips the non-secret fields", () => {
@@ -26,6 +26,15 @@ describe("connect draft", () => {
     expect(loadDraft()).toBeNull();
   });
 
+  it("preserves Cloudflare routes and defaults legacy drafts to direct", () => {
+    saveDraft({ ...draft, transport: "cloudflareAccess" });
+    expect(loadDraft()?.transport).toBe("cloudflareAccess");
+    const { transport: ignored, ...legacy } = draft;
+    void ignored;
+    storage.setItem("px.ui.connectDraft", JSON.stringify(legacy));
+    expect(loadDraft()?.transport).toBe("direct");
+  });
+
   it("does not store an untouched form", () => {
     saveDraft({ ...draft, host: "", username: "", name: "", port: "22" });
     expect(loadDraft()).toBeNull();
@@ -33,10 +42,11 @@ describe("connect draft", () => {
   });
 
   it("never writes secrets, even if a caller passes them", () => {
-    const withSecret = { ...draft, password: "hunter2-secret", privateKey: "KEY-MATERIAL" } as ConnectDraft;
+    const withSecret = { ...draft, password: "hunter2-secret", privateKey: "KEY-MATERIAL", cloudflareToken: "DUMMY_CF_SECRET" } as ConnectDraft;
     saveDraft(withSecret);
     expect(storage.dump()).not.toContain("hunter2-secret");
     expect(storage.dump()).not.toContain("KEY-MATERIAL");
+    expect(storage.dump()).not.toContain("DUMMY_CF_SECRET");
     expect(loadDraft()).toEqual(draft);
   });
 

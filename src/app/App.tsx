@@ -1,3 +1,4 @@
+import { CloudflareAuthPanel } from "@/features/hosts/components/CloudflareAuthPanel";
 import { isTauri } from "@tauri-apps/api/core";
 import { recoverSessions } from "@/features/terminal/services/terminalRegistry";
 import { Transfers } from "@/features/transfers/Transfers";
@@ -40,6 +41,7 @@ export function App() {
   }, []);
   return (
     <div className="flex h-full flex-col">
+      <CloudflareAuthPanel />
       <Transfers />
       <main className={`min-h-0 flex-1 ${inTerminal ? "overflow-hidden" : "overflow-y-auto overscroll-contain"}`}>
         {tab === "connect" ? (

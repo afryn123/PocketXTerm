@@ -1,4 +1,5 @@
 mod background;
+mod cloudflare;
 mod commands;
 mod error;
 mod mobile;
@@ -6,7 +7,9 @@ mod sessions;
 mod ssh;
 mod state;
 mod storage;
+mod sync;
 mod transfers;
+mod transport;
 
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
@@ -22,6 +25,7 @@ pub fn run() {
 
     let result = tauri::Builder::default()
         .plugin(storage::init())
+        .plugin(cloudflare::init())
         .plugin(background::init())
         .plugin(mobile::local())
         .plugin(mobile::files())
@@ -48,6 +52,11 @@ pub fn run() {
             mobile::local_call,
             mobile::file_pick,
             mobile::file_release,
+            cloudflare::cloudflare_status,
+            cloudflare::cloudflare_login,
+            cloudflare::cloudflare_cancel_login,
+            cloudflare::cloudflare_forget,
+            cloudflare::cloudflare_open_warp,
         ])
         .build(tauri::generate_context!());
 
@@ -88,6 +97,7 @@ pub fn run() {
                 sessions.detach_all();
                 sessions.close_all();
                 transfers::cancel_all();
+                cloudflare::cancel_all();
                 transfers::platform_ready(false);
             }
         }),

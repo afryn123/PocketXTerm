@@ -17,7 +17,14 @@ private val TOOLS = mapOf(
     "ssh" to "libssh.so",
     "scp" to "libscp.so",
     "ssh-keygen" to "libssh-keygen.so",
+    "afr" to "libafr.so",
 )
+
+/** There is no root on Android; explain instead of failing with "not found". */
+private const val SUDO = "#!/system/bin/sh\n" +
+    "echo \"sudo: this terminal has no root access (Android apps cannot become root).\" >&2\n" +
+    "echo \"Run the command without sudo. Packages install with: afr install <name>\" >&2\n" +
+    "exit 1\n"
 
 object NativePty {
     init { System.loadLibrary("localpty") }
@@ -172,6 +179,13 @@ class ShellService : Service() {
                     android.system.Os.symlink(target.path, link.path)
                 }
             }
+            val sudo = File(bin, "sudo")
+            if (!sudo.isFile || sudo.readText() != SUDO) {
+                sudo.writeText(SUDO)
+                sudo.setExecutable(true, true)
+            }
+            // afr installs packages here (see afr-format PREFIX).
+            File(filesDir, "usr/bin").mkdirs()
         } catch (_: Exception) {}
     }
     private fun closeAll() { shells.values.forEach { it.running.set(false) } }

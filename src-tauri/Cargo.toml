@@ -43,6 +43,15 @@ sha2 = "0.11"
 zeroize = "1"
 russh-sftp = "4"
 tokio-util = { version = "0.7", features = ["rt"] }
+base64 = "0.22"
+crypto_box = "0.9.1"
+futures-util = { version = "0.3", features = ["sink"] }
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+webpki-roots = "1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
@@ -53,6 +62,8 @@ windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Wi
 
 [dev-dependencies]
 tempfile = "3"
+rsa = "0.9"
+rand = "0.8"
 
 [profile.release]
 codegen-units = 1

@@ -29,7 +29,7 @@ public class TransferInstrumentedTest {
     }
     private void removeFixture(File file) { if(file.isDirectory()){File[] children=file.listFiles();if(children!=null)for(File child:children)removeFixture(child);}assertTrue(file.delete()); }
     @Test public void sftpFolderBackgroundAndNotificationCancellation() throws Exception {
-        WebHarness ui=new WebHarness();String profile=null;String shell=null;java.util.List<String> ownJobs=new java.util.ArrayList<>();
+        WebHarness ui=new WebHarness();String profile=null;String shell=null;boolean createdTrust=false;java.util.List<String> ownJobs=new java.util.ArrayList<>();
         File fixture=new File(context.getCacheDir(),"sftp-instrumented-"+java.util.UUID.randomUUID());fixture.mkdirs();
         try {
             String fingerprint=InstrumentationRegistry.getArguments().getString("fingerprint");assertNotNull("Pass the localhost fixture fingerprint",fingerprint);
@@ -45,6 +45,7 @@ public class TransferInstrumentedTest {
             if("true".equals(hasPrompt)) {
                 assertEquals(JSONObject.quote(fingerprint),ui.js("window.__sftpHost.key.fingerprint"));
                 ui.async("window.__TAURI_INTERNALS__.invoke('ssh_host_key_respond',{sessionId:"+JSONObject.quote(shell)+",accept:true})");
+                createdTrust=true;
             }
             // Wait for authentication before starting a separate SFTP connection.
             SystemClock.sleep(500);
@@ -106,6 +107,11 @@ public class TransferInstrumentedTest {
             }
             if(shell!=null)ui.async("window.__TAURI_INTERNALS__.invoke('ssh_disconnect',{sessionId:"+JSONObject.quote(shell)+"}).catch(()=>null)");
             if(profile!=null)ui.async("window.__TAURI_INTERNALS__.invoke('saved_delete',{id:"+JSONObject.quote(profile)+"})");
+            if(createdTrust){
+                StringBuilder id=new StringBuilder();for(byte b:java.security.MessageDigest.getInstance("SHA-256").digest(("127.0.0.1"+(char)0+"22222").getBytes(java.nio.charset.StandardCharsets.UTF_8)))id.append(String.format(java.util.Locale.ROOT,"%02x",b&255));
+                File dbFile=new File(context.getNoBackupFilesDir(),"connection-vault/connections.sqlite3");
+                try(android.database.sqlite.SQLiteDatabase db=android.database.sqlite.SQLiteDatabase.openDatabase(dbFile.getAbsolutePath(),null,android.database.sqlite.SQLiteDatabase.OPEN_READWRITE)){db.delete("trusted_hosts","id=?",new String[]{id.toString()});}
+            }
             removeFixture(fixture);ui.release();
         }
     }

@@ -2,6 +2,7 @@
 //!
 //! Persisted keys use the encrypted SQLite store; tests may use memory only.
 
+use crate::sync::LockExt;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -80,7 +81,7 @@ impl KnownHosts {
     }
 
     pub fn get(&self, host: &str, port: u16) -> AppResult<Option<HostKeyInfo>> {
-        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let entries = self.entries.locked();
         if let Some(key) = entries.get(&(normalize_host(host), port)) {
             return Ok(Some(key.clone()));
         }
@@ -95,7 +96,7 @@ impl KnownHosts {
         if let Some(store) = &self.store {
             store.trust_host(host, port, &info)?;
         }
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let mut entries = self.entries.locked();
         if entries
             .get(&(normalize_host(host), port))
             .is_some_and(|expected| expected != &info)

@@ -1,4 +1,5 @@
 //! Uploads are independent SSH connections. No file bytes or saved secrets enter JS.
+use crate::sync::LockExt;
 use crate::{
     error::{AppError, AppResult},
     ssh::{
@@ -28,13 +29,38 @@ use tauri::State;
 use tokio::{io::AsyncWriteExt, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
 
+/// Serialized in camelCase for the UI and the encrypted job records; the
+/// names must not change or stored records stop decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferState {
+    Queued,
+    Connecting,
+    Transferring,
+    Cancelling,
+    Completed,
+    Cleaned,
+    Cancelled,
+    NeedsLogin,
+    Interrupted,
+    Failed,
+}
+impl TransferState {
+    pub fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Connecting | Self::Transferring | Self::Cancelling
+        )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferSummary {
     pub id: String,
     pub profile_id: String,
     pub name: String,
-    pub state: String,
+    pub state: TransferState,
     pub bytes_sent: u64,
     pub total_bytes: Option<u64>,
     pub files_done: u32,
@@ -46,11 +72,8 @@ pub struct TransferSummary {
     pub finalized: bool,
 }
 impl TransferSummary {
-    fn active(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "queued" | "connecting" | "transferring" | "cancelling"
-        )
+    pub fn active(&self) -> bool {
+        self.state.active()
     }
 }
 struct Job {
@@ -63,13 +86,23 @@ impl Job {
         self.update(|s| s.message = Some(value.into()));
     }
     fn update(&self, f: impl FnOnce(&mut TransferSummary)) {
-        f(&mut self.summary.lock().unwrap_or_else(|p| p.into_inner()));
+        f(&mut self.summary.locked());
     }
     fn snapshot(&self) -> TransferSummary {
-        self.summary
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.summary.locked().clone()
+    }
+    /// Without copying the summary.
+    fn is_active(&self) -> bool {
+        self.summary.locked().active()
+    }
+    /// Marks a job that could not start as failed and records it.
+    async fn fail(&self, error: &AppError) -> AppResult<()> {
+        self.update(|s| {
+            s.state = TransferState::Failed;
+            s.finalized = true;
+            s.message = Some(error.to_string());
+        });
+        self.persist().await
     }
     async fn persist(&self) -> AppResult<()> {
         let value = self.snapshot();
@@ -93,20 +126,15 @@ fn jobs() -> &'static Mutex<HashMap<String, Arc<Job>>> {
     JOBS.get_or_init(Mutex::default)
 }
 pub fn summaries() -> Vec<TransferSummary> {
-    jobs()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
-        .map(|j| j.snapshot())
-        .collect()
+    jobs().locked().values().map(|j| j.snapshot()).collect()
 }
 pub fn active_count() -> usize {
-    summaries().iter().filter(|s| s.active()).count()
+    jobs().locked().values().filter(|j| j.is_active()).count()
 }
 pub fn cancel(id: &str) {
-    if let Some(job) = jobs().lock().unwrap_or_else(|p| p.into_inner()).get(id) {
-        if job.snapshot().active() {
-            job.update(|s| s.state = "cancelling".into());
+    if let Some(job) = jobs().locked().get(id) {
+        if job.is_active() {
+            job.update(|s| s.state = TransferState::Cancelling);
             job.cancel.cancel();
         }
     }
@@ -133,23 +161,15 @@ struct SourceItem {
     file: Option<std::fs::File>,
 }
 static READ_LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
-async fn read_source(
-    mut file: std::fs::File,
-    token: &CancellationToken,
-) -> AppResult<(std::fs::File, Vec<u8>)> {
-    let reading = token.child_token();
-    let _cancel_on_drop = reading.clone().drop_guard();
-    let permit = READ_LIMIT
-        .get_or_init(|| Arc::new(Semaphore::new(2)))
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::SessionClosed)?;
-    tokio::task::spawn_blocking(move || {
-        // Keep the permit AND descriptor inside the actual blocking read.
-        // Cancelling the async waiter cannot create unbounded orphan IO tasks.
-        let _permit = permit;
-        let mut bytes = vec![0u8; 64 * 1024];
+const READ_CHUNK: usize = 64 * 1024;
+
+/// A selected file being streamed, with one buffer reused for every chunk.
+struct SourceReader {
+    file: std::fs::File,
+    buffer: Vec<u8>,
+}
+impl SourceReader {
+    fn new(file: std::fs::File) -> AppResult<Self> {
         #[cfg(target_os = "android")]
         {
             use std::os::fd::AsRawFd;
@@ -164,6 +184,32 @@ async fn read_source(
                 ));
             }
         }
+        Ok(Self {
+            file,
+            buffer: vec![0u8; READ_CHUNK],
+        })
+    }
+}
+
+/// Reads the next chunk into `source.buffer`; returns how many bytes (0 at
+/// the end). The reader travels into the blocking worker and back.
+async fn read_source(
+    mut source: SourceReader,
+    token: &CancellationToken,
+) -> AppResult<(SourceReader, usize)> {
+    let reading = token.child_token();
+    let _cancel_on_drop = reading.clone().drop_guard();
+    let permit = READ_LIMIT
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::SessionClosed)?;
+    tokio::task::spawn_blocking(move || {
+        // Keep the permit AND descriptor inside the actual blocking read.
+        // Cancelling the async waiter cannot create unbounded orphan IO tasks.
+        let _permit = permit;
+        let SourceReader { file, buffer } = &mut source;
         let count = loop {
             if reading.is_cancelled() {
                 return Err(AppError::Cancelled);
@@ -189,7 +235,7 @@ async fn read_source(
                     ));
                 }
             }
-            match file.read(&mut bytes) {
+            match file.read(buffer) {
                 Ok(count) => break count,
                 Err(error)
                     if matches!(
@@ -206,8 +252,7 @@ async fn read_source(
                 }
             }
         };
-        bytes.truncate(count);
-        Ok((file, bytes))
+        Ok((source, count))
     })
     .await
     .map_err(|_| AppError::SessionClosed)?
@@ -216,6 +261,19 @@ struct NativeSource {
     id: String,
     owner: String,
     released: AtomicBool,
+}
+/// Blocking call into FileSourcePlugin for one selection.
+#[cfg(target_os = "android")]
+fn files_call<T: serde::de::DeserializeOwned>(
+    command: &str,
+    id: &str,
+    owner: &str,
+) -> AppResult<T> {
+    crate::mobile::FILES
+        .get()
+        .ok_or(AppError::Storage)?
+        .run_mobile_plugin(command, serde_json::json!({"id": id, "owner": owner}))
+        .map_err(|_| AppError::InvalidInput("selected file or folder is unavailable".into()))
 }
 impl NativeSource {
     async fn call<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -226,17 +284,9 @@ impl NativeSource {
         {
             let id = self.id.clone();
             let owner = self.owner.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::mobile::FILES
-                    .get()
-                    .ok_or(AppError::Storage)?
-                    .run_mobile_plugin(command, serde_json::json!({"id": id, "owner": owner}))
-                    .map_err(|_| {
-                        AppError::InvalidInput("selected file or folder is unavailable".into())
-                    })
-            })
-            .await
-            .map_err(|_| AppError::Storage)?
+            tokio::task::spawn_blocking(move || files_call(command, &id, &owner))
+                .await
+                .map_err(|_| AppError::Storage)?
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -261,13 +311,7 @@ impl NativeSource {
             let id = self.id.clone();
             let owner = self.owner.clone();
             tokio::task::spawn_blocking(move || {
-                let item: Response = crate::mobile::FILES
-                    .get()
-                    .ok_or(AppError::Storage)?
-                    .run_mobile_plugin("next", serde_json::json!({"id": id, "owner": owner}))
-                    .map_err(|_| {
-                        AppError::InvalidInput("selected file or folder is unavailable".into())
-                    })?;
+                let item: Response = files_call("next", &id, &owner)?;
                 // Adopt ownership inside the worker: cancellation may abandon its
                 // JoinHandle, in which case dropping the result still closes the FD.
                 let file = match item.fd {
@@ -312,12 +356,7 @@ impl Drop for NativeSource {
             let owner = self.owner.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn_blocking(move || {
-                    if let Some(files) = crate::mobile::FILES.get() {
-                        let _ = files.run_mobile_plugin::<serde_json::Value>(
-                            "release",
-                            serde_json::json!({"id": id, "owner": owner}),
-                        );
-                    }
+                    let _ = files_call::<serde_json::Value>("release", &id, &owner);
                 });
             }
         }
@@ -330,9 +369,9 @@ async fn restore(store: Arc<SavedStore>) -> AppResult<()> {
         let loaded = tokio::task::spawn_blocking(move || copy.load_transfers::<TransferSummary>()).await.map_err(|_| AppError::Storage)??;
         let mut restored = Vec::new();
         {
-            let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = jobs().locked();
             for mut summary in loaded {
-                if summary.active() { summary.state = "interrupted".into(); summary.message = Some("The previous process stopped. Completed files were kept; check any pending temporary file.".into()); }
+                if summary.active() { summary.state = TransferState::Interrupted; summary.message = Some("The previous process stopped. Completed files were kept; check any pending temporary file.".into()); }
                 summary.finalized = true;
                 let job = Arc::new(Job { summary: Mutex::new(summary.clone()), cancel: CancellationToken::new(), store: store.clone() });
                 map.entry(summary.id).or_insert_with(|| job.clone()); restored.push(job);
@@ -357,7 +396,7 @@ pub fn transfer_cancel(id: String) {
 #[tauri::command]
 pub async fn transfer_forget(id: String) -> AppResult<()> {
     let job = {
-        let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = jobs().locked();
         let job = map.get(&id).ok_or(AppError::SessionNotFound)?;
         let snapshot = job.snapshot();
         if snapshot.active() || !snapshot.finalized || snapshot.partial.is_some() {
@@ -381,8 +420,8 @@ pub async fn transfer_cleanup(
 ) -> AppResult<()> {
     let _submission = SUBMISSIONS.lock().await;
     let job = {
-        let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
-        if map.values().filter(|j| j.snapshot().active()).count() >= 8 {
+        let mut map = jobs().locked();
+        if map.values().filter(|j| j.is_active()).count() >= 8 {
             return Err(AppError::InvalidInput("transfer queue is full".into()));
         }
         let old = map.get(&id).ok_or(AppError::SessionNotFound)?;
@@ -400,7 +439,7 @@ pub async fn transfer_cleanup(
                 "temporary file identity is invalid".into(),
             ));
         }
-        snapshot.state = "queued".into();
+        snapshot.state = TransferState::Queued;
         snapshot.finalized = false;
         let job = Arc::new(Job {
             summary: Mutex::new(snapshot),
@@ -411,12 +450,7 @@ pub async fn transfer_cleanup(
         job
     };
     if let Err(error) = crate::background::transfer_started() {
-        job.update(|s| {
-            s.state = "failed".into();
-            s.finalized = true;
-            s.message = Some(error.to_string());
-        });
-        job.persist().await?;
+        job.fail(&error).await?;
         return Err(error);
     }
     let summary = job.snapshot();
@@ -452,11 +486,8 @@ pub async fn transfer_start(
             "transfer queue is full (maximum 8)".into(),
         ));
     }
-    if summaries().len() >= 50
-        && summaries()
-            .iter()
-            .all(|s| s.active() || s.partial.is_some())
-    {
+    let history = summaries();
+    if history.len() >= 50 && history.iter().all(|s| s.active() || s.partial.is_some()) {
         return Err(AppError::InvalidInput(
             "clean pending temporary files before adding more transfers".into(),
         ));
@@ -478,7 +509,7 @@ pub async fn transfer_start(
             id: id.clone(),
             profile_id: request.profile_id.clone(),
             name: info.name,
-            state: "queued".into(),
+            state: TransferState::Queued,
             bytes_sent: 0,
             total_bytes: info.size,
             files_done: 0,
@@ -493,8 +524,8 @@ pub async fn transfer_start(
     });
     job.persist().await?;
     {
-        let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
-        if map.values().filter(|j| j.snapshot().active()).count() >= 8 {
+        let mut map = jobs().locked();
+        if map.values().filter(|j| j.is_active()).count() >= 8 {
             return Err(AppError::InvalidInput("transfer queue is full".into()));
         }
         // Keep bounded recent history in memory; encrypted disk records are retained
@@ -502,7 +533,10 @@ pub async fn transfer_start(
         while map.len() >= 50 {
             let old = map
                 .iter()
-                .find(|(_, j)| !j.snapshot().active() && j.snapshot().partial.is_none())
+                .find(|(_, j)| {
+                    let s = j.summary.locked();
+                    !s.active() && s.partial.is_none()
+                })
                 .map(|(id, _)| id.clone());
             if let Some(old) = old {
                 map.remove(&old);
@@ -513,12 +547,7 @@ pub async fn transfer_start(
         map.insert(id.clone(), job.clone());
     }
     if let Err(error) = crate::background::transfer_started() {
-        job.update(|s| {
-            s.state = "failed".into();
-            s.finalized = true;
-            s.message = Some(error.to_string());
-        });
-        job.persist().await?;
+        job.fail(&error).await?;
         source.release().await;
         return Err(error);
     }
@@ -576,6 +605,8 @@ async fn execute(
     let semaphore = LIMIT.get_or_init(|| Arc::new(Semaphore::new(2))).clone();
     let mut ssh = None;
     let mut sftp = None;
+    let connection_prompt = Arc::new(HostKeyPrompt::default());
+    let _connection_cleanup = connection_prompt.cleanup();
     let result = async {
         let _permit = tokio::select! { biased; _ = job.cancel.cancelled() => return Err(AppError::Cancelled), permit = semaphore.acquire_owned() => permit.map_err(|_| AppError::SessionClosed)? };
         // The OS job/service must own the work before any network IO starts.
@@ -584,16 +615,16 @@ async fn execute(
             tokio::select! { biased; _ = job.cancel.cancelled() => return Err(AppError::Cancelled), _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
             if waiting.elapsed() > Duration::from_secs(120) { return Err(AppError::Timeout); }
         }
-        job.update(|s| s.state = "connecting".into()); job.persist().await?;
+        job.update(|s| s.state = TransferState::Connecting); job.persist().await?;
         job.phase("Loading saved connection");
         let store = job.store.clone();
         let params = tokio::task::spawn_blocking(move || store.connect_params(&request.profile_id, request.auth, 80, 24)).await.map_err(|_| AppError::Storage)??;
-        let host = params.host.clone(); let port = params.port; let known = known_hosts.clone();
+        let host = crate::transport::trust_host(params.transport, &params.host); let port = params.port; let known = known_hosts.clone();
         if tokio::task::spawn_blocking(move || known.get(&host, port)).await.map_err(|_| AppError::Storage)??.is_none() {
             return Err(AppError::HostKeyRejected("connect to this saved session once to verify its host key before transferring".into()));
         }
         job.phase("Authenticating SFTP connection");
-        let handle = app_step(&job.cancel, client::connect_and_authenticate(&params, known_hosts, Arc::new(HostKeyPrompt::default()), EventSink::new(|_| {}))).await?;
+        let handle = app_step(&job.cancel, client::connect_and_authenticate(&params, known_hosts, connection_prompt.clone(), EventSink::new(|_| {}), false)).await?;
         drop(params.auth);
         ssh = Some(handle);
         job.phase("Opening SFTP subsystem");
@@ -612,7 +643,7 @@ async fn execute(
         let base = step(&job.cancel, connection.canonicalize(request.destination.as_str())).await?.to_string();
         let metadata = step(&job.cancel, connection.metadata(base.as_str())).await?;
         if !metadata.is_dir() { return Err(AppError::InvalidInput("destination must be an existing directory".into())); }
-        job.update(|s| s.state = "transferring".into()); job.persist().await?;
+        job.update(|s| s.state = TransferState::Transferring); job.persist().await?;
         let started = Instant::now(); let mut last_saved = Instant::now();
         loop {
             job.phase("Reading selected content");
@@ -637,14 +668,13 @@ async fn execute(
             job.phase("Opening temporary destination file");
             let mut remote = step(&job.cancel, connection.open_with_flags_and_attributes(partial.as_str(), OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attrs)).await?;
             job.phase("Streaming selected file");
-            let mut input = Some(item.file.take().ok_or(AppError::InvalidInput("file could not be opened".into()))?);
+            let mut input = Some(SourceReader::new(item.file.take().ok_or(AppError::InvalidInput("file could not be opened".into()))?)?);
             let mut file_bytes = 0u64;
             loop {
-                let (file, buffer) = app_step(&job.cancel, read_source(input.take().ok_or(AppError::SessionClosed)?, &job.cancel)).await?;
-                input = Some(file);
-                let read = buffer.len();
+                let (source, read) = app_step(&job.cancel, read_source(input.take().ok_or(AppError::SessionClosed)?, &job.cancel)).await?;
                 if read == 0 { break; }
-                step(&job.cancel, remote.write_all(&buffer)).await?;
+                step(&job.cancel, remote.write_all(&source.buffer[..read])).await?;
+                input = Some(source);
                 // Await acknowledgement before reporting bytes as transferred.
                 step(&job.cancel, remote.flush()).await?;
                 file_bytes += read as u64;
@@ -689,21 +719,25 @@ async fn execute(
         s.bytes_per_second = 0;
         match result {
             Ok(()) if cleanup => {
-                s.state = "cleaned".into();
+                s.state = TransferState::Cleaned;
                 s.message =
                     Some("Temporary remote file removed. Completed files were kept.".into());
             }
             Ok(()) => {
-                s.state = "completed".into();
+                s.state = TransferState::Completed;
                 s.total_bytes = Some(s.bytes_sent);
                 s.message = None;
             }
             Err(AppError::Cancelled) => {
-                s.state = "cancelled".into();
+                s.state = TransferState::Cancelled;
                 s.message = Some("Transfer cancelled. Completed files were kept.".into());
             }
+            Err(AppError::CloudflareLoginRequired) => {
+                s.state = TransferState::NeedsLogin;
+                s.message = Some("Cloudflare sign-in required. Open the app to sign in, then choose the source again to retry this upload.".into());
+            }
             Err(error) => {
-                s.state = "failed".into();
+                s.state = TransferState::Failed;
                 s.message = Some(format!(
                     "{}: {error}",
                     s.message.take().unwrap_or_else(|| "Transfer".into())
@@ -714,11 +748,34 @@ async fn execute(
     let _ = job.persist().await;
     job.update(|s| s.finalized = true);
     let _ = job.persist().await;
+    if job.snapshot().state == TransferState::NeedsLogin {
+        crate::cloudflare::notify_login_required().await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn state_names_stay_compatible_with_stored_records_and_the_ui() {
+        use TransferState::*;
+        for (state, name) in [
+            (Queued, "queued"),
+            (Connecting, "connecting"),
+            (Transferring, "transferring"),
+            (Cancelling, "cancelling"),
+            (Completed, "completed"),
+            (Cleaned, "cleaned"),
+            (Cancelled, "cancelled"),
+            (NeedsLogin, "needsLogin"),
+            (Interrupted, "interrupted"),
+            (Failed, "failed"),
+        ] {
+            let text = serde_json::to_string(&state).unwrap();
+            assert_eq!(text, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<TransferState>(&text).unwrap(), state);
+        }
+    }
     #[test]
     fn rejects_traversal_and_control_characters() {
         for path in [
@@ -734,6 +791,27 @@ mod tests {
             assert!(relative_path(path).is_err(), "{path:?}");
         }
         assert!(relative_path("folder/sub/file.txt").is_ok());
+    }
+    #[tokio::test]
+    async fn streams_a_file_in_chunks_through_one_buffer() {
+        let data: Vec<u8> = (0..READ_CHUNK * 2 + 123).map(|i| i as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let token = CancellationToken::new();
+        let mut source = SourceReader::new(file).unwrap();
+        let buffer = source.buffer.as_ptr();
+        let mut read_back = Vec::new();
+        loop {
+            let (next, read) = read_source(source, &token).await.unwrap();
+            assert_eq!(next.buffer.as_ptr(), buffer, "the buffer is reused");
+            if read == 0 {
+                break;
+            }
+            read_back.extend_from_slice(&next.buffer[..read]);
+            source = next;
+        }
+        assert_eq!(read_back, data);
     }
     #[tokio::test]
     async fn cancellation_interrupts_an_unresponsive_operation() {

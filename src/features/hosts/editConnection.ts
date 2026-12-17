@@ -1,6 +1,7 @@
 import type { SavedConnection } from "@/lib/tauri";
 
 export interface ConnectionTarget {
+  transport?: SavedConnection["transport"];
   host: string;
   port: number;
   username: string;
@@ -20,6 +21,7 @@ function normalizeHost(host: string): string {
 export function canKeepCredentials(saved: SavedConnection, next: ConnectionTarget): boolean {
   return (
     saved.hasCredentials &&
+    (saved.transport ?? "direct") === (next.transport ?? "direct") &&
     normalizeHost(saved.host) === normalizeHost(next.host) &&
     saved.port === next.port &&
     saved.username === next.username.trim() &&
