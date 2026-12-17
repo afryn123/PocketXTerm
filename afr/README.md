@@ -8,7 +8,6 @@ repository served from Cloudflare R2 (`https://pxterm-pkgs.afriyan.my.id/stable/
 | Crate | Purpose |
 |---|---|
 | `format/` (`afr-format`) | Index format, ed25519 signatures, version ordering, dependency plans, archive path safety. Shared by the phone client and the publisher. |
-| `repo-cli/` (`afr-repo`) | Maintainer CLI: `pack`, `keygen`, `add`, `remove`, `sign`, `verify`. |
 | `client/` (`afr`) | Phone client, shipped in the companion APK as `libafr.so`: `update`, `search`, `show`, `install`, `upgrade`, `remove`, `list`. Built by the `afrClient` Gradle task. |
 
 ## Trust model
@@ -26,24 +25,16 @@ repository served from Cloudflare R2 (`https://pxterm-pkgs.afriyan.my.id/stable/
 Write access to the bucket is therefore not enough to ship code to phones.
 The signing key must stay offline (never in git, R2 or CI).
 
-## Workflow
+## Publishing
 
-```sh
-cargo build --release            # in afr/
-afr-repo pack  ./tree jq.tar.zst # tree = files relative to the prefix
-afr-repo keygen --out afr-signing.key                    # once
-afr-repo add   --repo ./stable --name jq --version 1.7.1-1 \
-               --license MIT --description "JSON processor" jq.tar.zst
-afr-repo sign  --repo ./stable --key afr-signing.key     # valid 30 days
-afr-repo verify --repo ./stable --pubkey afr-ed25519:...
-```
+Package recipes and the maintainer CLI `afr-repo` (`pack`, `keygen`, `add`,
+`sign`, `verify`, `publish` to R2) live in the separate
+`pocketxterm-packages` repository, checked out next to this one. `afr-repo`
+depends on `format/` by path, so a format change here is picked up by the
+publisher on its next build; run its tests after changing `format/`.
 
-Upload `stable/pool/` first, then `index.json` and `index.json.sig`.
 Never upload `index.draft.json` or the signing key. Re-sign at least monthly
 (even without changes) so the index does not expire on phones.
-
-Cache rules on the custom domain: `stable/index.json*` short (about 5 min),
-`stable/pool/*` long and immutable.
 
 ## Testing on a phone without publishing
 
