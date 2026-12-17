@@ -132,17 +132,19 @@ fn ciphertext_cannot_be_swapped_between_records_or_record_types() {
     let (_directory, store) = fixture();
     let first = store.save(request(true)).unwrap();
     let second = store.save(request(true)).unwrap();
-    let db = store.database().unwrap();
-    db.execute("UPDATE saved_connections SET credentials = (SELECT credentials FROM saved_connections WHERE id = ?1) WHERE id = ?2", params![first.id, second.id]).unwrap();
+    store.database().unwrap().execute("UPDATE saved_connections SET credentials = (SELECT credentials FROM saved_connections WHERE id = ?1) WHERE id = ?2", params![first.id, second.id]).unwrap();
     assert!(matches!(
         store.connect_params(&second.id, None, 80, 24),
         Err(AppError::Storage)
     ));
-    db.execute(
-        "UPDATE saved_connections SET credentials = payload WHERE id = ?1",
-        [&first.id],
-    )
-    .unwrap();
+    store
+        .database()
+        .unwrap()
+        .execute(
+            "UPDATE saved_connections SET credentials = payload WHERE id = ?1",
+            [&first.id],
+        )
+        .unwrap();
     assert!(matches!(
         store.connect_params(&first.id, None, 80, 24),
         Err(AppError::Storage)
@@ -410,8 +412,9 @@ fn route_changes_require_new_credentials_and_legacy_profiles_default_to_direct()
         store.update(change),
         Err(AppError::InvalidInput(_))
     ));
-    let db = store.database().unwrap();
-    let blob: Vec<u8> = db
+    let blob: Vec<u8> = store
+        .database()
+        .unwrap()
         .query_row(
             "SELECT payload FROM saved_connections WHERE id=?1",
             [&saved.id],
@@ -422,16 +425,19 @@ fn route_changes_require_new_credentials_and_legacy_profiles_default_to_direct()
         .decode(&format!("profile:{}", saved.id), &blob)
         .unwrap();
     old.as_object_mut().unwrap().remove("transport");
-    db.execute(
-        "UPDATE saved_connections SET payload=?1 WHERE id=?2",
-        params![
-            store
-                .encode(&format!("profile:{}", saved.id), &old)
-                .unwrap(),
-            saved.id
-        ],
-    )
-    .unwrap();
+    store
+        .database()
+        .unwrap()
+        .execute(
+            "UPDATE saved_connections SET payload=?1 WHERE id=?2",
+            params![
+                store
+                    .encode(&format!("profile:{}", saved.id), &old)
+                    .unwrap(),
+                saved.id
+            ],
+        )
+        .unwrap();
     assert_eq!(
         store
             .connect_params(&saved.id, None, 80, 24)
@@ -463,10 +469,9 @@ fn access_tokens_are_encrypted_bound_to_host_and_cannot_be_resurrected_after_for
         &std::fs::read(directory.path().join("connections.sqlite3")).unwrap(),
         "DUMMY_ACCESS_SECRET_12345"
     ));
-    let db = store.database().unwrap();
     let source = host_id("one.example.com", 443);
     let other = host_id("other.example.com", 443);
-    db.execute("INSERT INTO cloudflare_tokens(id,payload,updated_at) SELECT ?1,payload,updated_at FROM cloudflare_tokens WHERE id=?2",params![other,source]).unwrap();
+    store.database().unwrap().execute("INSERT INTO cloudflare_tokens(id,payload,updated_at) SELECT ?1,payload,updated_at FROM cloudflare_tokens WHERE id=?2",params![other,source]).unwrap();
     assert!(matches!(
         store.load_access::<serde_json::Value>("other.example.com"),
         Err(AppError::Storage)

@@ -6,8 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    ops::{Deref, DerefMut},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{
@@ -95,7 +96,39 @@ pub struct SavedConnection {
 pub struct SavedStore {
     protector: Protector,
     directory: Mutex<Option<PathBuf>>,
-    gate: Mutex<()>,
+    /// One connection, opened and migrated once. Holding its lock also
+    /// serializes every read-modify-write on the vault.
+    db: Mutex<Option<Connection>>,
+}
+
+/// Exclusive access to the open vault database.
+struct Db<'a>(MutexGuard<'a, Option<Connection>>);
+impl Deref for Db<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0
+            .as_ref()
+            .expect("database() opens the connection before returning")
+    }
+}
+impl DerefMut for Db<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0
+            .as_mut()
+            .expect("database() opens the connection before returning")
+    }
+}
+
+/// Counts serialized bytes without keeping them.
+struct Counter(usize);
+impl std::io::Write for Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl SavedStore {
@@ -103,11 +136,19 @@ impl SavedStore {
         Self {
             protector,
             directory: Mutex::new(directory),
-            gate: Mutex::new(()),
+            db: Mutex::new(None),
         }
     }
 
-    fn database(&self) -> AppResult<Connection> {
+    fn database(&self) -> AppResult<Db<'_>> {
+        let mut slot = self.db.lock().map_err(|_| AppError::Storage)?;
+        if slot.is_none() {
+            *slot = Some(self.open()?);
+        }
+        Ok(Db(slot))
+    }
+
+    fn open(&self) -> AppResult<Connection> {
         let mut directory = self.directory.lock().map_err(|_| AppError::Storage)?;
         if directory.is_none() {
             *directory = Some(self.protector.private_directory()?);
@@ -180,7 +221,13 @@ impl SavedStore {
     }
 
     fn encode<T: Serialize>(&self, context: &str, data: &T) -> AppResult<Vec<u8>> {
-        let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|_| AppError::Storage)?);
+        // Size the buffer exactly first: a growing Vec would free earlier
+        // copies of the plaintext without zeroing them.
+        let mut size = Counter(0);
+        serde_json::to_writer(&mut size, data).map_err(|_| AppError::Storage)?;
+        let mut plain = Zeroizing::new(Vec::with_capacity(size.0));
+        serde_json::to_writer(&mut *plain, data).map_err(|_| AppError::Storage)?;
+        debug_assert_eq!(plain.len(), plain.capacity());
         self.protector.seal(context, &plain)
     }
 
@@ -190,19 +237,19 @@ impl SavedStore {
         value: &T,
         current: impl FnOnce() -> bool,
     ) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
+        // `current()` is checked under the same lock as the write, so a
+        // concurrent forget cannot be undone by a late save.
+        let db = self.database()?;
         if !current() {
             return Err(AppError::Cancelled);
         }
         let id = host_id(host, 443);
         let payload = self.encode(&format!("cloudflare:{id}"), value)?;
-        let db = self.database()?;
         db.execute("INSERT INTO cloudflare_tokens (id,payload,updated_at) VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at", params![id,payload,now()]).map_err(|_| AppError::Storage)?;
         db.execute("DELETE FROM cloudflare_tokens WHERE id NOT IN (SELECT id FROM cloudflare_tokens ORDER BY updated_at DESC,rowid DESC LIMIT 16)", []).map_err(|_| AppError::Storage)?;
         Ok(())
     }
     pub fn load_access<T: serde::de::DeserializeOwned>(&self, host: &str) -> AppResult<Option<T>> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let id = host_id(host, 443);
         let payload: Option<Vec<u8>> = self
             .database()?
@@ -218,7 +265,6 @@ impl SavedStore {
             .transpose()
     }
     pub fn delete_access(&self, host: &str) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         self.database()?
             .execute(
                 "DELETE FROM cloudflare_tokens WHERE id=?1",
@@ -233,7 +279,6 @@ impl SavedStore {
         host: &str,
         matches: impl FnOnce(&T) -> bool,
     ) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let id = host_id(host, 443);
         let db = self.database()?;
         let payload: Option<Vec<u8>> = db
@@ -261,7 +306,6 @@ impl SavedStore {
         needs_cleanup: bool,
         finished: bool,
     ) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let payload = self.encode(&format!("transfer:{id}"), value)?;
         let db = self.database()?;
         db.execute("INSERT INTO transfer_jobs (id,payload,updated_at,needs_cleanup,finished) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at, needs_cleanup=excluded.needs_cleanup, finished=excluded.finished", params![id, payload, now(), needs_cleanup, finished]).map_err(|_| AppError::Storage)?;
@@ -269,7 +313,6 @@ impl SavedStore {
         Ok(())
     }
     pub fn delete_transfer(&self, id: &str) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         self.database()?
             .execute("DELETE FROM transfer_jobs WHERE id = ?1", [id])
             .map_err(|_| AppError::Storage)?;
@@ -277,7 +320,6 @@ impl SavedStore {
     }
 
     pub fn load_transfers<T: serde::de::DeserializeOwned>(&self) -> AppResult<Vec<T>> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let db = self.database()?;
         let mut statement = db.prepare("SELECT id,payload FROM transfer_jobs ORDER BY needs_cleanup DESC, finished ASC, updated_at DESC LIMIT 50").map_err(|_| AppError::Storage)?;
         let rows = statement
@@ -298,7 +340,6 @@ impl SavedStore {
     }
 
     pub fn save(&self, request: SaveConnection) -> AppResult<SavedConnection> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let auth_type = auth_type_of(&request.auth)?.to_owned();
         let profile = validated_profile(
             &request.name,
@@ -337,7 +378,6 @@ impl SavedStore {
     /// target (host, port, username) and the auth type are unchanged, so an
     /// edit can never redirect a remembered secret to a different server.
     pub fn update(&self, request: UpdateConnection) -> AppResult<SavedConnection> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let UpdateConnection {
             id,
             name,
@@ -410,7 +450,6 @@ impl SavedStore {
     }
 
     pub fn list(&self) -> AppResult<Vec<SavedConnection>> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let db = self.database()?;
         let mut statement = db.prepare("SELECT id, payload, created_at, last_used_at, credentials IS NOT NULL FROM saved_connections ORDER BY COALESCE(last_used_at, created_at) DESC, rowid DESC").map_err(|_| AppError::Storage)?;
         let rows = statement
@@ -440,7 +479,6 @@ impl SavedStore {
         cols: u32,
         rows: u32,
     ) -> AppResult<ConnectParams> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let db = self.database()?;
         let (payload, credentials): (Vec<u8>, Option<Vec<u8>>) = db
             .query_row(
@@ -476,7 +514,6 @@ impl SavedStore {
     }
 
     pub fn mark_used(&self, id: &str) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         self.database()?
             .execute(
                 "UPDATE saved_connections SET last_used_at = ?1 WHERE id = ?2",
@@ -487,7 +524,6 @@ impl SavedStore {
     }
 
     pub fn delete(&self, id: &str) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let count = self
             .database()?
             .execute("DELETE FROM saved_connections WHERE id = ?1", [id])
@@ -499,7 +535,6 @@ impl SavedStore {
     }
 
     pub fn host_key(&self, host: &str, port: u16) -> AppResult<Option<HostKeyInfo>> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let id = host_id(host, port);
         let payload: Option<Vec<u8>> = self
             .database()?
@@ -516,7 +551,6 @@ impl SavedStore {
     }
 
     pub fn trust_host(&self, host: &str, port: u16, key: &HostKeyInfo) -> AppResult<()> {
-        let _guard = self.gate.lock().map_err(|_| AppError::Storage)?;
         let id = host_id(host, port);
         let context = format!("host:{id}");
         let mut db = self.database()?;
