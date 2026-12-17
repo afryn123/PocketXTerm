@@ -69,6 +69,19 @@ impl Job {
     fn snapshot(&self) -> TransferSummary {
         self.summary.locked().clone()
     }
+    /// Without copying the summary.
+    fn is_active(&self) -> bool {
+        self.summary.locked().active()
+    }
+    /// Marks a job that could not start as failed and records it.
+    async fn fail(&self, error: &AppError) -> AppResult<()> {
+        self.update(|s| {
+            s.state = "failed".into();
+            s.finalized = true;
+            s.message = Some(error.to_string());
+        });
+        self.persist().await
+    }
     async fn persist(&self) -> AppResult<()> {
         let value = self.snapshot();
         let store = self.store.clone();
@@ -94,11 +107,11 @@ pub fn summaries() -> Vec<TransferSummary> {
     jobs().locked().values().map(|j| j.snapshot()).collect()
 }
 pub fn active_count() -> usize {
-    summaries().iter().filter(|s| s.active()).count()
+    jobs().locked().values().filter(|j| j.is_active()).count()
 }
 pub fn cancel(id: &str) {
     if let Some(job) = jobs().locked().get(id) {
-        if job.snapshot().active() {
+        if job.is_active() {
             job.update(|s| s.state = "cancelling".into());
             job.cancel.cancel();
         }
@@ -210,6 +223,19 @@ struct NativeSource {
     owner: String,
     released: AtomicBool,
 }
+/// Blocking call into FileSourcePlugin for one selection.
+#[cfg(target_os = "android")]
+fn files_call<T: serde::de::DeserializeOwned>(
+    command: &str,
+    id: &str,
+    owner: &str,
+) -> AppResult<T> {
+    crate::mobile::FILES
+        .get()
+        .ok_or(AppError::Storage)?
+        .run_mobile_plugin(command, serde_json::json!({"id": id, "owner": owner}))
+        .map_err(|_| AppError::InvalidInput("selected file or folder is unavailable".into()))
+}
 impl NativeSource {
     async fn call<T: serde::de::DeserializeOwned + Send + 'static>(
         &self,
@@ -219,17 +245,9 @@ impl NativeSource {
         {
             let id = self.id.clone();
             let owner = self.owner.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::mobile::FILES
-                    .get()
-                    .ok_or(AppError::Storage)?
-                    .run_mobile_plugin(command, serde_json::json!({"id": id, "owner": owner}))
-                    .map_err(|_| {
-                        AppError::InvalidInput("selected file or folder is unavailable".into())
-                    })
-            })
-            .await
-            .map_err(|_| AppError::Storage)?
+            tokio::task::spawn_blocking(move || files_call(command, &id, &owner))
+                .await
+                .map_err(|_| AppError::Storage)?
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -254,13 +272,7 @@ impl NativeSource {
             let id = self.id.clone();
             let owner = self.owner.clone();
             tokio::task::spawn_blocking(move || {
-                let item: Response = crate::mobile::FILES
-                    .get()
-                    .ok_or(AppError::Storage)?
-                    .run_mobile_plugin("next", serde_json::json!({"id": id, "owner": owner}))
-                    .map_err(|_| {
-                        AppError::InvalidInput("selected file or folder is unavailable".into())
-                    })?;
+                let item: Response = files_call("next", &id, &owner)?;
                 // Adopt ownership inside the worker: cancellation may abandon its
                 // JoinHandle, in which case dropping the result still closes the FD.
                 let file = match item.fd {
@@ -305,12 +317,7 @@ impl Drop for NativeSource {
             let owner = self.owner.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn_blocking(move || {
-                    if let Some(files) = crate::mobile::FILES.get() {
-                        let _ = files.run_mobile_plugin::<serde_json::Value>(
-                            "release",
-                            serde_json::json!({"id": id, "owner": owner}),
-                        );
-                    }
+                    let _ = files_call::<serde_json::Value>("release", &id, &owner);
                 });
             }
         }
@@ -375,7 +382,7 @@ pub async fn transfer_cleanup(
     let _submission = SUBMISSIONS.lock().await;
     let job = {
         let mut map = jobs().locked();
-        if map.values().filter(|j| j.snapshot().active()).count() >= 8 {
+        if map.values().filter(|j| j.is_active()).count() >= 8 {
             return Err(AppError::InvalidInput("transfer queue is full".into()));
         }
         let old = map.get(&id).ok_or(AppError::SessionNotFound)?;
@@ -404,12 +411,7 @@ pub async fn transfer_cleanup(
         job
     };
     if let Err(error) = crate::background::transfer_started() {
-        job.update(|s| {
-            s.state = "failed".into();
-            s.finalized = true;
-            s.message = Some(error.to_string());
-        });
-        job.persist().await?;
+        job.fail(&error).await?;
         return Err(error);
     }
     let summary = job.snapshot();
@@ -445,11 +447,8 @@ pub async fn transfer_start(
             "transfer queue is full (maximum 8)".into(),
         ));
     }
-    if summaries().len() >= 50
-        && summaries()
-            .iter()
-            .all(|s| s.active() || s.partial.is_some())
-    {
+    let history = summaries();
+    if history.len() >= 50 && history.iter().all(|s| s.active() || s.partial.is_some()) {
         return Err(AppError::InvalidInput(
             "clean pending temporary files before adding more transfers".into(),
         ));
@@ -487,7 +486,7 @@ pub async fn transfer_start(
     job.persist().await?;
     {
         let mut map = jobs().locked();
-        if map.values().filter(|j| j.snapshot().active()).count() >= 8 {
+        if map.values().filter(|j| j.is_active()).count() >= 8 {
             return Err(AppError::InvalidInput("transfer queue is full".into()));
         }
         // Keep bounded recent history in memory; encrypted disk records are retained
@@ -495,7 +494,10 @@ pub async fn transfer_start(
         while map.len() >= 50 {
             let old = map
                 .iter()
-                .find(|(_, j)| !j.snapshot().active() && j.snapshot().partial.is_none())
+                .find(|(_, j)| {
+                    let s = j.summary.locked();
+                    !s.active() && s.partial.is_none()
+                })
                 .map(|(id, _)| id.clone());
             if let Some(old) = old {
                 map.remove(&old);
@@ -506,12 +508,7 @@ pub async fn transfer_start(
         map.insert(id.clone(), job.clone());
     }
     if let Err(error) = crate::background::transfer_started() {
-        job.update(|s| {
-            s.state = "failed".into();
-            s.finalized = true;
-            s.message = Some(error.to_string());
-        });
-        job.persist().await?;
+        job.fail(&error).await?;
         source.release().await;
         return Err(error);
     }
