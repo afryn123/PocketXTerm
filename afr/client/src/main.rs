@@ -163,6 +163,15 @@ impl Ctx {
         Ok(all)
     }
 
+    /// Installed packages the index still offers (candidates for upgrade).
+    fn in_index<'a>(installed: &'a BTreeMap<String, Manifest>, index: &Index) -> Vec<&'a str> {
+        installed
+            .keys()
+            .map(String::as_str)
+            .filter(|n| index.packages.contains_key(*n))
+            .collect()
+    }
+
     fn versions(installed: &BTreeMap<String, Manifest>) -> BTreeMap<String, String> {
         installed
             .iter()
@@ -312,11 +321,7 @@ fn update(ctx: &Ctx) -> Result<()> {
     let installed = ctx.installed()?;
     let upgrades = format::install_plan(
         &parsed,
-        &installed
-            .keys()
-            .map(String::as_str)
-            .filter(|n| parsed.packages.contains_key(*n))
-            .collect::<Vec<_>>(),
+        &Ctx::in_index(&installed, &parsed),
         &Ctx::versions(&installed),
     )
     .map_err(err)?;
@@ -459,7 +464,7 @@ fn install_one(
         depends: package.depends.clone(),
         files: staged.files.clone(),
     };
-    let mut record = previous.iter().cloned().collect::<BTreeSet<_>>();
+    let mut record = previous.clone();
     record.extend(staged.files.iter().cloned());
     let interim = Manifest {
         files: record.into_iter().collect(),
@@ -485,7 +490,8 @@ fn install_one(
         }
         fs::rename(staging.join(file), &dest).map_err(|e| format!("{file}: {e}"))?;
     }
-    for old in previous.iter().filter(|f| !staged.files.contains(f)) {
+    let current: BTreeSet<&String> = staged.files.iter().collect();
+    for old in previous.iter().filter(|f| !current.contains(f)) {
         let _ = fs::remove_file(ctx.root.join(old));
         prune_dirs(&ctx.root, old);
     }
@@ -506,11 +512,7 @@ fn install(ctx: &Ctx, names: &[String], upgrade_all: bool) -> Result<()> {
     let index = ctx.index()?;
     let mut installed = ctx.installed()?;
     let requested: Vec<&str> = if upgrade_all {
-        installed
-            .keys()
-            .map(String::as_str)
-            .filter(|n| index.packages.contains_key(*n))
-            .collect()
+        Ctx::in_index(&installed, &index)
     } else {
         names.iter().map(String::as_str).collect()
     };
@@ -615,18 +617,22 @@ fn remove(ctx: &Ctx, names: &[String]) -> Result<()> {
 
 // ------------------------------------------------------------ queries
 
+fn print_package(name: &str, p: &format::Package, installed: &BTreeMap<String, Manifest>) {
+    let mark = if installed.contains_key(name) {
+        " [installed]"
+    } else {
+        ""
+    };
+    println!("{name} {}{mark}\n    {}", p.version, p.description);
+}
+
 fn list(ctx: &Ctx, all: bool) -> Result<()> {
     let installed = ctx.installed()?;
     let index = ctx.index();
     if all {
         let index = index?;
         for (name, p) in &index.packages {
-            let mark = if installed.contains_key(name) {
-                " [installed]"
-            } else {
-                ""
-            };
-            println!("{name} {}{mark}\n    {}", p.version, p.description);
+            print_package(name, p, &installed);
         }
         return Ok(());
     }
@@ -654,12 +660,7 @@ fn search(ctx: &Ctx, term: &str) -> Result<()> {
     for (name, p) in &index.packages {
         if name.contains(&term) || p.description.to_lowercase().contains(&term) {
             found += 1;
-            let mark = if installed.contains_key(name) {
-                " [installed]"
-            } else {
-                ""
-            };
-            println!("{name} {}{mark}\n    {}", p.version, p.description);
+            print_package(name, p, &installed);
         }
     }
     if found == 0 {

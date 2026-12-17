@@ -35,7 +35,8 @@ pub const MAX_SIG_BYTES: usize = 4 * 1024;
 /// Tolerated clock difference between the signer and the phone.
 pub const CLOCK_SKEW_SECS: u64 = 10 * 60;
 
-const PUBLIC_PREFIX: &str = "afr-ed25519:";
+/// Text form of a public key: this prefix, then standard base64.
+pub const PUBLIC_PREFIX: &str = "afr-ed25519:";
 const SECRET_PREFIX: &str = "afr-ed25519-secret:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +115,13 @@ pub struct Package {
 pub struct SignatureFile {
     pub key_id: String,
     pub signature: String,
+}
+
+impl Package {
+    /// Whether `bytes` is exactly the archive this entry describes.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.len() as u64 == self.size && sha256_hex(bytes) == self.sha256
+    }
 }
 
 impl Index {
@@ -249,17 +257,21 @@ pub fn public_key_to_text(key: &VerifyingKey) -> String {
     format!("{PUBLIC_PREFIX}{}", STANDARD.encode(key.as_bytes()))
 }
 
-pub fn public_key_from_text(text: &str) -> Result<VerifyingKey> {
+/// `prefix` followed by base64 of exactly 32 bytes.
+fn key_bytes(text: &str, prefix: &str) -> Result<[u8; 32]> {
     let raw = text
         .trim()
-        .strip_prefix(PUBLIC_PREFIX)
+        .strip_prefix(prefix)
         .ok_or(Error::BadSignature)?;
-    let bytes: [u8; 32] = STANDARD
+    STANDARD
         .decode(raw)
         .map_err(|_| Error::BadSignature)?
         .try_into()
-        .map_err(|_| Error::BadSignature)?;
-    VerifyingKey::from_bytes(&bytes).map_err(|_| Error::BadSignature)
+        .map_err(|_| Error::BadSignature)
+}
+
+pub fn public_key_from_text(text: &str) -> Result<VerifyingKey> {
+    VerifyingKey::from_bytes(&key_bytes(text, PUBLIC_PREFIX)?).map_err(|_| Error::BadSignature)
 }
 
 pub fn secret_key_to_text(key: &SigningKey) -> String {
@@ -267,16 +279,10 @@ pub fn secret_key_to_text(key: &SigningKey) -> String {
 }
 
 pub fn secret_key_from_text(text: &str) -> Result<SigningKey> {
-    let raw = text
-        .trim()
-        .strip_prefix(SECRET_PREFIX)
-        .ok_or(Error::BadSignature)?;
-    let bytes: [u8; 32] = STANDARD
-        .decode(raw)
-        .map_err(|_| Error::BadSignature)?
-        .try_into()
-        .map_err(|_| Error::BadSignature)?;
-    Ok(SigningKey::from_bytes(&bytes))
+    let mut bytes = key_bytes(text, SECRET_PREFIX)?;
+    let key = SigningKey::from_bytes(&bytes);
+    bytes.fill(0);
+    Ok(key)
 }
 
 // ------------------------------------------------------- sign / verify
@@ -342,12 +348,9 @@ pub fn verify_signature(index: &[u8], sig: &[u8], trusted: &[VerifyingKey]) -> R
 /// Debian-style version comparison (`dpkg --compare-versions`), without
 /// epochs: `~` sorts before everything, so `1.0~rc1 < 1.0 < 1.0-1`.
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    let split = |v: &str| match v.rfind('-') {
-        Some(i) => (v[..i].to_owned(), v[i + 1..].to_owned()),
-        None => (v.to_owned(), String::new()),
-    };
-    let (au, ar) = split(a);
-    let (bu, br) = split(b);
+    // `upstream-revision`; without a dash the revision is empty.
+    let (au, ar) = a.rsplit_once('-').unwrap_or((a, ""));
+    let (bu, br) = b.rsplit_once('-').unwrap_or((b, ""));
     compare_part(au.as_bytes(), bu.as_bytes())
         .then_with(|| compare_part(ar.as_bytes(), br.as_bytes()))
 }
