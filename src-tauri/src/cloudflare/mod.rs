@@ -463,13 +463,25 @@ pub async fn cloudflare_login(host: String, remember: bool) -> AppResult<()> {
     outcome
 }
 
+/// Calls CloudflarePlatformPlugin on Android. Plugin error details are not
+/// shown to the user; `failure` is.
+#[cfg(target_os = "android")]
+async fn platform<T: serde::de::DeserializeOwned>(
+    command: &str,
+    args: impl Serialize,
+    failure: &str,
+) -> AppResult<T> {
+    PLATFORM
+        .get()
+        .ok_or(AppError::SessionClosed)?
+        .run_mobile_plugin_async(command, args)
+        .await
+        .map_err(|_| AppError::Cloudflare(failure.into()))
+}
+
 async fn notify_signed_in() {
     #[cfg(target_os = "android")]
-    if let Some(platform) = PLATFORM.get() {
-        let _ = platform
-            .run_mobile_plugin_async::<serde_json::Value>("signedIn", ())
-            .await;
-    }
+    let _ = platform::<serde_json::Value>("signedIn", (), "").await;
 }
 
 fn stop_login(entry: &Arc<Entry>, forget: bool) {
@@ -532,11 +544,7 @@ pub fn active_logins() -> usize {
 
 pub async fn notify_login_required() {
     #[cfg(target_os = "android")]
-    if let Some(platform) = PLATFORM.get() {
-        let _ = platform
-            .run_mobile_plugin_async::<serde_json::Value>("attention", ())
-            .await;
-    }
+    let _ = platform::<serde_json::Value>("attention", (), "").await;
 }
 
 pub fn cancel_all() {
@@ -549,14 +557,12 @@ pub fn cancel_all() {
 async fn open_browser(url: &str) -> AppResult<()> {
     #[cfg(target_os = "android")]
     {
-        let _: serde_json::Value = PLATFORM
-            .get()
-            .ok_or(AppError::SessionClosed)?
-            .run_mobile_plugin_async("browser", serde_json::json!({"url": url}))
-            .await
-            .map_err(|_| {
-                AppError::Cloudflare("open the app to sign in through the browser".into())
-            })?;
+        platform::<serde_json::Value>(
+            "browser",
+            serde_json::json!({"url": url}),
+            "open the app to sign in through the browser",
+        )
+        .await?;
         Ok(())
     }
     #[cfg(windows)]
@@ -589,16 +595,12 @@ pub async fn require_warp() -> AppResult<()> {
         struct Network {
             vpn_active: bool,
         }
-        let network: Network = PLATFORM
-            .get()
-            .ok_or(AppError::SessionClosed)?
-            .run_mobile_plugin_async("warpReady", ())
-            .await
-            .map_err(|_| {
-                AppError::Cloudflare(
-                    "could not verify VPN routing; open Cloudflare One Client".into(),
-                )
-            })?;
+        let network: Network = platform(
+            "warpReady",
+            (),
+            "could not verify VPN routing; open Cloudflare One Client",
+        )
+        .await?;
         if !network.vpn_active {
             return Err(AppError::Cloudflare(
                 "activate Cloudflare One Client for your organization before using the WARP route"
@@ -615,14 +617,12 @@ pub async fn require_warp() -> AppResult<()> {
 pub async fn cloudflare_open_warp() -> AppResult<()> {
     #[cfg(target_os = "android")]
     {
-        let _: serde_json::Value = PLATFORM
-            .get()
-            .ok_or(AppError::SessionClosed)?
-            .run_mobile_plugin_async("warp", ())
-            .await
-            .map_err(|_| {
-                AppError::Cloudflare("could not open Cloudflare One Client or VPN settings".into())
-            })?;
+        platform::<serde_json::Value>(
+            "warp",
+            (),
+            "could not open Cloudflare One Client or VPN settings",
+        )
+        .await?;
         Ok(())
     }
     #[cfg(not(target_os = "android"))]
