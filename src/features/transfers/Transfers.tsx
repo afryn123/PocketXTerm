@@ -5,9 +5,12 @@ import { Upload, X, ChevronDown, ChevronUp } from "lucide-react";
 import { errorMessage, savedConnections, type AuthMethod, type SavedConnection } from "@/lib/tauri";
 import { CredentialsDialog } from "@/features/hosts/components/CredentialsDialog";
 
-interface Transfer { id: string; profileId: string; name: string; state: string; bytesSent: number; totalBytes: number | null; filesDone: number; bytesPerSecond: number; destination: string; partial: string | null; message: string | null; finalized: boolean }
+// Mirrors TransferState in src-tauri/src/transfers.rs.
+type TransferState = "queued" | "connecting" | "transferring" | "cancelling" | "completed" | "cleaned" | "cancelled" | "needsLogin" | "interrupted" | "failed";
+interface Transfer { id: string; profileId: string; name: string; state: TransferState; bytesSent: number; totalBytes: number | null; filesDone: number; bytesPerSecond: number; destination: string; partial: string | null; message: string | null; finalized: boolean }
 interface Selection { id: string; name: string; directory: boolean; size: number | null; cancelled?: boolean }
-const active = (job: Transfer) => ["queued", "connecting", "transferring", "cancelling"].includes(job.state);
+const ACTIVE: readonly TransferState[] = ["queued", "connecting", "transferring", "cancelling"];
+const active = (job: Transfer) => ACTIVE.includes(job.state);
 const useTransfers = create<{ jobs: Transfer[]; selected: SavedConnection | null; expanded: boolean }>(() => ({ jobs: [], selected: null, expanded: false }));
 export const selectTransfer = (selected: SavedConnection) => useTransfers.setState({ selected });
 const sourceCall = <T,>(command: string, args: Record<string, unknown>) => invoke<T>(command === "pick" ? "file_pick" : "file_release", args);

@@ -29,13 +29,38 @@ use tauri::State;
 use tokio::{io::AsyncWriteExt, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
 
+/// Serialized in camelCase for the UI and the encrypted job records; the
+/// names must not change or stored records stop decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferState {
+    Queued,
+    Connecting,
+    Transferring,
+    Cancelling,
+    Completed,
+    Cleaned,
+    Cancelled,
+    NeedsLogin,
+    Interrupted,
+    Failed,
+}
+impl TransferState {
+    pub fn active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Connecting | Self::Transferring | Self::Cancelling
+        )
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransferSummary {
     pub id: String,
     pub profile_id: String,
     pub name: String,
-    pub state: String,
+    pub state: TransferState,
     pub bytes_sent: u64,
     pub total_bytes: Option<u64>,
     pub files_done: u32,
@@ -47,11 +72,8 @@ pub struct TransferSummary {
     pub finalized: bool,
 }
 impl TransferSummary {
-    fn active(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "queued" | "connecting" | "transferring" | "cancelling"
-        )
+    pub fn active(&self) -> bool {
+        self.state.active()
     }
 }
 struct Job {
@@ -76,7 +98,7 @@ impl Job {
     /// Marks a job that could not start as failed and records it.
     async fn fail(&self, error: &AppError) -> AppResult<()> {
         self.update(|s| {
-            s.state = "failed".into();
+            s.state = TransferState::Failed;
             s.finalized = true;
             s.message = Some(error.to_string());
         });
@@ -112,7 +134,7 @@ pub fn active_count() -> usize {
 pub fn cancel(id: &str) {
     if let Some(job) = jobs().locked().get(id) {
         if job.is_active() {
-            job.update(|s| s.state = "cancelling".into());
+            job.update(|s| s.state = TransferState::Cancelling);
             job.cancel.cancel();
         }
     }
@@ -332,7 +354,7 @@ async fn restore(store: Arc<SavedStore>) -> AppResult<()> {
         {
             let mut map = jobs().locked();
             for mut summary in loaded {
-                if summary.active() { summary.state = "interrupted".into(); summary.message = Some("The previous process stopped. Completed files were kept; check any pending temporary file.".into()); }
+                if summary.active() { summary.state = TransferState::Interrupted; summary.message = Some("The previous process stopped. Completed files were kept; check any pending temporary file.".into()); }
                 summary.finalized = true;
                 let job = Arc::new(Job { summary: Mutex::new(summary.clone()), cancel: CancellationToken::new(), store: store.clone() });
                 map.entry(summary.id).or_insert_with(|| job.clone()); restored.push(job);
@@ -400,7 +422,7 @@ pub async fn transfer_cleanup(
                 "temporary file identity is invalid".into(),
             ));
         }
-        snapshot.state = "queued".into();
+        snapshot.state = TransferState::Queued;
         snapshot.finalized = false;
         let job = Arc::new(Job {
             summary: Mutex::new(snapshot),
@@ -470,7 +492,7 @@ pub async fn transfer_start(
             id: id.clone(),
             profile_id: request.profile_id.clone(),
             name: info.name,
-            state: "queued".into(),
+            state: TransferState::Queued,
             bytes_sent: 0,
             total_bytes: info.size,
             files_done: 0,
@@ -576,7 +598,7 @@ async fn execute(
             tokio::select! { biased; _ = job.cancel.cancelled() => return Err(AppError::Cancelled), _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
             if waiting.elapsed() > Duration::from_secs(120) { return Err(AppError::Timeout); }
         }
-        job.update(|s| s.state = "connecting".into()); job.persist().await?;
+        job.update(|s| s.state = TransferState::Connecting); job.persist().await?;
         job.phase("Loading saved connection");
         let store = job.store.clone();
         let params = tokio::task::spawn_blocking(move || store.connect_params(&request.profile_id, request.auth, 80, 24)).await.map_err(|_| AppError::Storage)??;
@@ -604,7 +626,7 @@ async fn execute(
         let base = step(&job.cancel, connection.canonicalize(request.destination.as_str())).await?.to_string();
         let metadata = step(&job.cancel, connection.metadata(base.as_str())).await?;
         if !metadata.is_dir() { return Err(AppError::InvalidInput("destination must be an existing directory".into())); }
-        job.update(|s| s.state = "transferring".into()); job.persist().await?;
+        job.update(|s| s.state = TransferState::Transferring); job.persist().await?;
         let started = Instant::now(); let mut last_saved = Instant::now();
         loop {
             job.phase("Reading selected content");
@@ -681,25 +703,25 @@ async fn execute(
         s.bytes_per_second = 0;
         match result {
             Ok(()) if cleanup => {
-                s.state = "cleaned".into();
+                s.state = TransferState::Cleaned;
                 s.message =
                     Some("Temporary remote file removed. Completed files were kept.".into());
             }
             Ok(()) => {
-                s.state = "completed".into();
+                s.state = TransferState::Completed;
                 s.total_bytes = Some(s.bytes_sent);
                 s.message = None;
             }
             Err(AppError::Cancelled) => {
-                s.state = "cancelled".into();
+                s.state = TransferState::Cancelled;
                 s.message = Some("Transfer cancelled. Completed files were kept.".into());
             }
             Err(AppError::CloudflareLoginRequired) => {
-                s.state = "needsLogin".into();
+                s.state = TransferState::NeedsLogin;
                 s.message = Some("Cloudflare sign-in required. Open the app to sign in, then choose the source again to retry this upload.".into());
             }
             Err(error) => {
-                s.state = "failed".into();
+                s.state = TransferState::Failed;
                 s.message = Some(format!(
                     "{}: {error}",
                     s.message.take().unwrap_or_else(|| "Transfer".into())
@@ -710,7 +732,7 @@ async fn execute(
     let _ = job.persist().await;
     job.update(|s| s.finalized = true);
     let _ = job.persist().await;
-    if job.snapshot().state == "needsLogin" {
+    if job.snapshot().state == TransferState::NeedsLogin {
         crate::cloudflare::notify_login_required().await;
     }
 }
@@ -718,6 +740,26 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn state_names_stay_compatible_with_stored_records_and_the_ui() {
+        use TransferState::*;
+        for (state, name) in [
+            (Queued, "queued"),
+            (Connecting, "connecting"),
+            (Transferring, "transferring"),
+            (Cancelling, "cancelling"),
+            (Completed, "completed"),
+            (Cleaned, "cleaned"),
+            (Cancelled, "cancelled"),
+            (NeedsLogin, "needsLogin"),
+            (Interrupted, "interrupted"),
+            (Failed, "failed"),
+        ] {
+            let text = serde_json::to_string(&state).unwrap();
+            assert_eq!(text, format!("\"{name}\""));
+            assert_eq!(serde_json::from_str::<TransferState>(&text).unwrap(), state);
+        }
+    }
     #[test]
     fn rejects_traversal_and_control_characters() {
         for path in [

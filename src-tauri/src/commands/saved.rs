@@ -32,14 +32,9 @@ pub async fn saved_save(
 /// Transfers resolve their target from the saved profile, so the profile must
 /// not change or disappear while one is running or has remote leftovers.
 fn has_pending_transfers(id: &str) -> bool {
-    crate::transfers::summaries().iter().any(|job| {
-        job.profile_id == id
-            && (job.partial.is_some()
-                || matches!(
-                    job.state.as_str(),
-                    "queued" | "connecting" | "transferring" | "cancelling"
-                ))
-    })
+    crate::transfers::summaries()
+        .iter()
+        .any(|job| job.profile_id == id && (job.partial.is_some() || job.active()))
 }
 
 #[tauri::command]
