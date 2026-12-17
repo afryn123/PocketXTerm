@@ -17,3 +17,5 @@ src-tauri/gen/android/keystore.properties
 .env.*
 .DS_Store
 /beta-app
+# afr package build recipes are kept outside this repository
+afr/packages/
