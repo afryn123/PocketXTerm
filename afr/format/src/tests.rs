@@ -208,3 +208,105 @@ fn committed_stable_key_is_valid() {
     let key = public_key_from_text(include_str!("../../keys/stable.pub")).unwrap();
     assert_eq!(key_id(&key), "465996d5337bce3a");
 }
+
+mod archive_rules {
+    use crate::archive::{read_archive, EntryKind};
+    use crate::Error;
+
+    type Spec<'a> = (&'a str, tar::EntryType, &'a [u8], Option<&'a str>);
+
+    /// Builds a .tar.zst without tar's own path sanitizing, so hostile
+    /// names can be tested.
+    fn tar_zst(entries: &[Spec]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, data, link) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o4777);
+            if let Some(link) = link {
+                header.set_link_name(link).unwrap();
+            }
+            let name = path.as_bytes();
+            header.as_old_mut().name[..name.len()].copy_from_slice(name);
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        zstd::encode_all(&builder.into_inner().unwrap()[..], 3).unwrap()
+    }
+
+    fn walk(bytes: &[u8]) -> Result<Vec<(String, EntryKind, Vec<u8>)>, Error> {
+        let mut seen = Vec::new();
+        read_archive(bytes, |path, kind, contents| -> Result<(), Error> {
+            let mut data = Vec::new();
+            contents.read_to_end(&mut data).unwrap();
+            seen.push((path.to_owned(), kind, data));
+            Ok(())
+        })?;
+        Ok(seen)
+    }
+
+    #[test]
+    fn accepts_a_normal_package_and_strips_special_mode_bits() {
+        use tar::EntryType::*;
+        let entries = walk(&tar_zst(&[
+            ("./bin", Directory, b"", None),
+            ("bin/tool", Regular, b"\x7fELF", None),
+            ("bin/alias", Symlink, b"", Some("tool")),
+            ("bin/copy", Link, b"", Some("bin/tool")),
+        ]))
+        .unwrap();
+        assert_eq!(entries[0].0, "bin");
+        assert_eq!(
+            entries[1].1,
+            EntryKind::File {
+                mode: 0o755,
+                size: 4
+            }
+        );
+        assert_eq!(entries[1].2, b"\x7fELF");
+        assert_eq!(
+            entries[2].1,
+            EntryKind::Symlink {
+                target: "tool".into()
+            }
+        );
+        assert_eq!(
+            entries[3].1,
+            EntryKind::HardLink {
+                target: "bin/tool".into()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_hostile_archives() {
+        use tar::EntryType::*;
+        let cases: &[&[Spec]] = &[
+            &[("../evil", Regular, b"x", None)],
+            &[("bin/x", Symlink, b"", Some("/system/bin/sh"))],
+            &[("bin/x", Symlink, b"", Some("../../escape"))],
+            &[("dev", Char, b"", None)],
+            // The same path twice (second copy could replace the first).
+            &[
+                ("bin/x", Regular, b"a", None),
+                ("bin/x", Regular, b"b", None),
+            ],
+            // Writing through a symlink of the same archive.
+            &[
+                ("lib", Symlink, b"", Some("bin")),
+                ("lib/x", Regular, b"x", None),
+            ],
+            // Hard links only to earlier regular files.
+            &[("bin/x", Link, b"", Some("bin/missing"))],
+            &[
+                ("bin/l", Symlink, b"", Some("y")),
+                ("bin/x", Link, b"", Some("bin/l")),
+            ],
+        ];
+        for entries in cases {
+            assert!(walk(&tar_zst(entries)).is_err(), "{entries:?}");
+        }
+        assert!(walk(b"not zstd").is_err());
+    }
+}

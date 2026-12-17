@@ -339,67 +339,55 @@ struct Staged {
     dirs: BTreeSet<String>,
 }
 
-/// Unpacks a verified archive into `staging`, re-checking every entry.
+/// Unpacks a verified archive into `staging`. Every entry is re-checked by
+/// [`format::archive::read_archive`], the same rules the publisher applies.
 fn unpack(archive: impl Read, staging: &Path) -> Result<Staged> {
+    use format::archive::EntryKind;
     if staging.exists() {
         fs::remove_dir_all(staging).map_err(err)?;
     }
     fs::create_dir_all(staging).map_err(err)?;
-    let decoder = zstd::stream::read::Decoder::new(archive).map_err(err)?;
-    let mut archive = tar::Archive::new(decoder);
     let mut staged = Staged {
         files: Vec::new(),
         dirs: BTreeSet::new(),
     };
-    for entry in archive.entries().map_err(err)? {
-        let mut entry = entry.map_err(err)?;
-        let raw = String::from_utf8(entry.path_bytes().into_owned())
-            .map_err(|_| "non-UTF-8 path in package".to_owned())?;
-        let rel = format::archive_entry_path(&raw).map_err(err)?;
-        let dest = staging.join(&rel);
+    format::archive::read_archive(archive, |rel, kind, contents| -> Result<()> {
+        let dest = staging.join(rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(err)?;
         }
-        use tar::EntryType::*;
-        match entry.header().entry_type() {
-            Directory => {
+        match kind {
+            EntryKind::Directory => {
                 fs::create_dir_all(&dest).map_err(err)?;
-                staged.dirs.insert(rel);
-                continue;
+                staged.dirs.insert(rel.to_owned());
+                return Ok(());
             }
-            Regular | Continuous => {
+            EntryKind::File { mode, .. } => {
                 let mut file = fs::File::create(&dest).map_err(err)?;
-                io::copy(&mut entry, &mut file).map_err(err)?;
+                io::copy(contents, &mut file).map_err(err)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = entry.header().mode().map_err(err)? & 0o755;
                     fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).map_err(err)?;
                 }
+                #[cfg(not(unix))]
+                let _ = mode;
             }
-            Symlink => {
-                let target = entry.link_name_bytes().ok_or("symlink without target")?;
-                let target = std::str::from_utf8(&target)
-                    .map_err(|_| "non-UTF-8 link")?
-                    .to_owned();
-                format::check_symlink(&rel, &target).map_err(err)?;
+            EntryKind::Symlink { target } => {
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &dest).map_err(err)?;
                 #[cfg(not(unix))]
-                return Err(format!("symlinks are only supported on Android ({rel})"));
+                return Err(format!(
+                    "symlinks are only supported on Android ({rel} -> {target})"
+                ));
             }
-            Link => {
-                let target = entry.link_name_bytes().ok_or("hard link without target")?;
-                let target = format::archive_entry_path(
-                    std::str::from_utf8(&target).map_err(|_| "non-UTF-8 link")?,
-                )
-                .map_err(err)?;
+            EntryKind::HardLink { target } => {
                 fs::copy(staging.join(&target), &dest).map_err(|e| format!("{rel}: {e}"))?;
             }
-            other => return Err(format!("{rel}: unsupported entry type {other:?}")),
         }
-        staged.files.push(rel);
-    }
+        staged.files.push(rel.to_owned());
+        Ok(())
+    })?;
     Ok(staged)
 }
 

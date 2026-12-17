@@ -14,6 +14,8 @@
 //! archive is accepted only if its SHA-256 and size match the signed index.
 //! Whoever can write to the bucket still cannot ship code the phone will run.
 
+pub mod archive;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -53,6 +55,8 @@ pub enum Error {
     MissingPackage(String),
     DependencyCycle(String),
     UnsafePath(String),
+    /// The package archive is corrupt or contains something not allowed.
+    Archive(String),
 }
 
 impl fmt::Display for Error {
@@ -66,11 +70,19 @@ impl fmt::Display for Error {
             Error::MissingPackage(name) => write!(f, "package not found: {name}"),
             Error::DependencyCycle(name) => write!(f, "dependency cycle involving {name}"),
             Error::UnsafePath(path) => write!(f, "unsafe path in package archive: {path}"),
+            Error::Archive(why) => write!(f, "package archive rejected: {why}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// For callers that report errors as plain text (the `afr` client).
+impl From<Error> for String {
+    fn from(error: Error) -> String {
+        error.to_string()
+    }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 

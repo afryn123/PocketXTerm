@@ -19,7 +19,10 @@ repository served from Cloudflare R2 (`https://pxterm-pkgs.afriyan.my.id/stable/
   expired (`valid_until`, default 30 days) and not dated in the future.
 - Every archive must match the SHA-256 and size in the signed index, and may
   only contain regular files, directories and links that stay inside the
-  prefix.
+  prefix: no path twice, nothing below a symlink of the same archive, hard
+  links only to an earlier regular file, at most 100 000 entries, modes
+  limited to 0755. `afr-format`'s `archive::read_archive` applies these
+  rules for both the phone and the publisher.
 - Published archives are immutable: a changed package needs a new revision.
 
 Write access to the bucket is therefore not enough to ship code to phones.
