@@ -5,7 +5,11 @@ plugins {
 android {
     namespace = "com.pocketxterm.local"
     compileSdk = 37
-    defaultConfig { applicationId = "com.pocketxterm.local"; minSdk = 24; targetSdk = 37; versionCode = 1; versionName = "0.1.0"
+    // targetSdk 28 on purpose: Android only lets apps targeting <= 28 execute
+    // files in their own data directory, which `afr` packages need (verified
+    // on Android 12: untrusted_app_27 can exec, untrusted_app gets EACCES).
+    // Sideload-only, like Termux. The main app keeps the current target SDK.
+    defaultConfig { applicationId = "com.pocketxterm.local"; minSdk = 24; targetSdk = 28; versionCode = 1; versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     // build/native: the PTY library; prebuilt/jniLibs: nano, ssh, scp and
     // ssh-keygen from scripts/local-tools (packaged as lib*.so so Android
@@ -22,6 +26,8 @@ android {
             }
         }
     }
+    // The old target is intentional (see defaultConfig); Play-only lint check.
+    lint { disable += "ExpiredTargetSdkVersion" }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 }
 }
 kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8 } }
