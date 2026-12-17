@@ -161,23 +161,15 @@ struct SourceItem {
     file: Option<std::fs::File>,
 }
 static READ_LIMIT: OnceLock<Arc<Semaphore>> = OnceLock::new();
-async fn read_source(
-    mut file: std::fs::File,
-    token: &CancellationToken,
-) -> AppResult<(std::fs::File, Vec<u8>)> {
-    let reading = token.child_token();
-    let _cancel_on_drop = reading.clone().drop_guard();
-    let permit = READ_LIMIT
-        .get_or_init(|| Arc::new(Semaphore::new(2)))
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::SessionClosed)?;
-    tokio::task::spawn_blocking(move || {
-        // Keep the permit AND descriptor inside the actual blocking read.
-        // Cancelling the async waiter cannot create unbounded orphan IO tasks.
-        let _permit = permit;
-        let mut bytes = vec![0u8; 64 * 1024];
+const READ_CHUNK: usize = 64 * 1024;
+
+/// A selected file being streamed, with one buffer reused for every chunk.
+struct SourceReader {
+    file: std::fs::File,
+    buffer: Vec<u8>,
+}
+impl SourceReader {
+    fn new(file: std::fs::File) -> AppResult<Self> {
         #[cfg(target_os = "android")]
         {
             use std::os::fd::AsRawFd;
@@ -192,6 +184,32 @@ async fn read_source(
                 ));
             }
         }
+        Ok(Self {
+            file,
+            buffer: vec![0u8; READ_CHUNK],
+        })
+    }
+}
+
+/// Reads the next chunk into `source.buffer`; returns how many bytes (0 at
+/// the end). The reader travels into the blocking worker and back.
+async fn read_source(
+    mut source: SourceReader,
+    token: &CancellationToken,
+) -> AppResult<(SourceReader, usize)> {
+    let reading = token.child_token();
+    let _cancel_on_drop = reading.clone().drop_guard();
+    let permit = READ_LIMIT
+        .get_or_init(|| Arc::new(Semaphore::new(2)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::SessionClosed)?;
+    tokio::task::spawn_blocking(move || {
+        // Keep the permit AND descriptor inside the actual blocking read.
+        // Cancelling the async waiter cannot create unbounded orphan IO tasks.
+        let _permit = permit;
+        let SourceReader { file, buffer } = &mut source;
         let count = loop {
             if reading.is_cancelled() {
                 return Err(AppError::Cancelled);
@@ -217,7 +235,7 @@ async fn read_source(
                     ));
                 }
             }
-            match file.read(&mut bytes) {
+            match file.read(buffer) {
                 Ok(count) => break count,
                 Err(error)
                     if matches!(
@@ -234,8 +252,7 @@ async fn read_source(
                 }
             }
         };
-        bytes.truncate(count);
-        Ok((file, bytes))
+        Ok((source, count))
     })
     .await
     .map_err(|_| AppError::SessionClosed)?
@@ -651,14 +668,13 @@ async fn execute(
             job.phase("Opening temporary destination file");
             let mut remote = step(&job.cancel, connection.open_with_flags_and_attributes(partial.as_str(), OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE, attrs)).await?;
             job.phase("Streaming selected file");
-            let mut input = Some(item.file.take().ok_or(AppError::InvalidInput("file could not be opened".into()))?);
+            let mut input = Some(SourceReader::new(item.file.take().ok_or(AppError::InvalidInput("file could not be opened".into()))?)?);
             let mut file_bytes = 0u64;
             loop {
-                let (file, buffer) = app_step(&job.cancel, read_source(input.take().ok_or(AppError::SessionClosed)?, &job.cancel)).await?;
-                input = Some(file);
-                let read = buffer.len();
+                let (source, read) = app_step(&job.cancel, read_source(input.take().ok_or(AppError::SessionClosed)?, &job.cancel)).await?;
                 if read == 0 { break; }
-                step(&job.cancel, remote.write_all(&buffer)).await?;
+                step(&job.cancel, remote.write_all(&source.buffer[..read])).await?;
+                input = Some(source);
                 // Await acknowledgement before reporting bytes as transferred.
                 step(&job.cancel, remote.flush()).await?;
                 file_bytes += read as u64;
@@ -775,6 +791,27 @@ mod tests {
             assert!(relative_path(path).is_err(), "{path:?}");
         }
         assert!(relative_path("folder/sub/file.txt").is_ok());
+    }
+    #[tokio::test]
+    async fn streams_a_file_in_chunks_through_one_buffer() {
+        let data: Vec<u8> = (0..READ_CHUNK * 2 + 123).map(|i| i as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        std::io::Seek::rewind(&mut file).unwrap();
+        let token = CancellationToken::new();
+        let mut source = SourceReader::new(file).unwrap();
+        let buffer = source.buffer.as_ptr();
+        let mut read_back = Vec::new();
+        loop {
+            let (next, read) = read_source(source, &token).await.unwrap();
+            assert_eq!(next.buffer.as_ptr(), buffer, "the buffer is reused");
+            if read == 0 {
+                break;
+            }
+            read_back.extend_from_slice(&next.buffer[..read]);
+            source = next;
+        }
+        assert_eq!(read_back, data);
     }
     #[tokio::test]
     async fn cancellation_interrupts_an_unresponsive_operation() {
