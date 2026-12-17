@@ -1,0 +1,23 @@
+[package]
+name = "afr"
+description = "Package manager for the PocketXterm local terminal"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[features]
+# Also trust afr/keys/dev.pub. Only for test builds against a local repo;
+# release builds of the companion never enable it.
+dev-key = []
+
+[dependencies]
+afr-format = { path = "../format" }
+ed25519-dalek = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"

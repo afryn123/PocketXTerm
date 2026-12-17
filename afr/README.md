@@ -9,6 +9,7 @@ repository served from Cloudflare R2 (`https://pxterm-pkgs.afriyan.my.id/stable/
 |---|---|
 | `format/` (`afr-format`) | Index format, ed25519 signatures, version ordering, dependency plans, archive path safety. Shared by the phone client and the publisher. |
 | `repo-cli/` (`afr-repo`) | Maintainer CLI: `pack`, `keygen`, `add`, `remove`, `sign`, `verify`. |
+| `client/` (`afr`) | Phone client, shipped in the companion APK as `libafr.so`: `update`, `search`, `show`, `install`, `upgrade`, `remove`, `list`. Built by the `afrClient` Gradle task. |
 
 ## Trust model
 
@@ -43,3 +44,12 @@ Never upload `index.draft.json` or the signing key. Re-sign at least monthly
 
 Cache rules on the custom domain: `stable/index.json*` short (about 5 min),
 `stable/pool/*` long and immutable.
+
+## Testing on a phone without publishing
+
+Build the companion with `PX_AFR_DEV_KEY=1` (debug builds only) so it also
+trusts `keys/dev.pub`, sign a local repository with the matching dev key,
+serve it with `python -m http.server 8787`, run `adb reverse tcp:8787
+tcp:8787`, then in the local terminal: `AFR_REPO=http://127.0.0.1:8787/ afr update`.
+`AFR_REPO` accepts HTTPS, or plain HTTP to 127.0.0.1/localhost only.
+Release builds never trust the dev key.
