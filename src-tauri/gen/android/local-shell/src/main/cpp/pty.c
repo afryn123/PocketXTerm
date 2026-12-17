@@ -27,7 +27,7 @@ JNIEXPORT jintArray JNICALL Java_com_pocketxterm_local_NativePty_open(JNIEnv *en
     if (snprintf(home_env, sizeof(home_env), "HOME=%s", home) >= (int)sizeof(home_env) || snprintf(tmp_env, sizeof(tmp_env), "TMPDIR=%s/tmp", home) >= (int)sizeof(tmp_env)
         || snprintf(rc_env, sizeof(rc_env), "ENV=%s/.pocketxterm/mkshrc", home) >= (int)sizeof(rc_env)
         // Bundled tools (nano, ssh, scp, ssh-keygen) first; see installTools().
-        || snprintf(path_env, sizeof(path_env), "PATH=%s/.pocketxterm/bin:/system/bin:/system/xbin", home) >= (int)sizeof(path_env)) {
+        || snprintf(path_env, sizeof(path_env), "PATH=%s/.pocketxterm/bin:/data/data/com.pocketxterm.local/files/usr/bin:/system/bin:/system/xbin", home) >= (int)sizeof(path_env)) {
         close(master); (*env)->ReleaseStringUTFChars(env, directory, home); return NULL;
     }
     char *argv[] = {"sh", "-i", NULL};

@@ -14,7 +14,8 @@ android {
     // build/native: the PTY library; prebuilt/jniLibs: nano, ssh, scp and
     // ssh-keygen from scripts/local-tools (packaged as lib*.so so Android
     // installs them as executable files).
-    sourceSets.getByName("main").jniLibs.srcDirs("build/native", "prebuilt/jniLibs")
+    // build/afr: the afr package manager (arm64 only, see afrClient below).
+    sourceSets.getByName("main").jniLibs.srcDirs("build/native", "build/afr", "prebuilt/jniLibs")
     // The tools are exec()'d, so they must be extracted to nativeLibraryDir
     // instead of staying compressed inside the APK.
     packaging { jniLibs { useLegacyPackaging = true } }
@@ -53,4 +54,31 @@ val nativePty = tasks.register("nativePty") {
         }
     }
 }
-tasks.named("preBuild") { dependsOn(nativePty) }
+// afr (Rust, ../../../../afr/client) for arm64, the only package architecture.
+// PX_AFR_DEV_KEY=1 also trusts afr/keys/dev.pub: local test builds only.
+val afrClient = tasks.register("afrClient") {
+    val workspace = rootProject.file("../../../afr")
+    val devKey = System.getenv("PX_AFR_DEV_KEY") == "1"
+    inputs.property("devKey", devKey)
+    inputs.files(fileTree(workspace) { include("client/**", "format/**", "keys/**", "Cargo.toml", "Cargo.lock"); exclude("target/**") })
+    val output = layout.buildDirectory.dir("afr")
+    outputs.dir(output)
+    val ndkBin = shellClang.parentFile.absolutePath
+    doLast {
+        val bin = File(ndkBin)
+        val clang = bin.resolve("aarch64-linux-android24-clang.cmd").absolutePath
+        val command = mutableListOf("cargo", "build", "-p", "afr", "--release", "--locked", "--target", "aarch64-linux-android")
+        if (devKey) command += listOf("--features", "dev-key")
+        val process = ProcessBuilder(command).directory(workspace).redirectErrorStream(true).apply {
+            environment()["CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"] = clang
+            environment()["CC_aarch64_linux_android"] = clang
+            environment()["AR_aarch64_linux_android"] = bin.resolve("llvm-ar.exe").absolutePath
+            environment()["CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS"] = "-C link-arg=-Wl,-z,max-page-size=16384"
+        }.start()
+        val log = process.inputStream.bufferedReader().readText()
+        check(process.waitFor() == 0) { log }
+        val folder = output.get().dir("arm64-v8a").asFile.apply { mkdirs() }
+        workspace.resolve("target/aarch64-linux-android/release/afr").copyTo(folder.resolve("libafr.so"), overwrite = true)
+    }
+}
+tasks.named("preBuild") { dependsOn(nativePty, afrClient) }

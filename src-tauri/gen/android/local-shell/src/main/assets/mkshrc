@@ -160,11 +160,12 @@ function pxhelp {
 	print -r -- "  ssh user@host        connect to a server (keys in ~/.ssh)"
 	print -r -- "  scp SRC user@host:DST  copy files over SSH"
 	print -r -- "  ssh-keygen -t ed25519  create a key pair"
+	print -r -- "  afr install PKG       install packages (afr help)"
 	print -r -- "${b}Customize$r ${g}(edit ~/.mkshrc, then open a new session)$r"
 	print -r -- "  PX_PROMPT=minimal    one-line prompt"
 	print -r -- "  PX_NO_BANNER=1       hide the welcome banner"
 	print -r -- "  PS1='...'            your own prompt"
-	print -r -- "${g}This is Android's built-in shell plus the tools above: there is no apt, bash or root.$r"
+	print -r -- "${g}Android's built-in shell plus the tools above. No root or sudo; install extra packages with afr.$r"
 }
 
 [[ -r $HOME/.mkshrc ]] && . "$HOME/.mkshrc"
