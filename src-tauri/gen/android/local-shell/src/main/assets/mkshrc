@@ -148,6 +148,186 @@ function _px_banner {
 	print -r -- ""
 }
 
+# Network addresses. Android denies apps /proc/net, which its own ifconfig
+# needs, and its hostname has no -i/-I; `ip` still works for this app.
+
+# Address this device uses to reach the internet (looks up the route only,
+# nothing is sent).
+function myip {
+	typeset args
+	for args in "-4 route get 1.1.1.1" "-6 route get 2606:4700:4700::1111"; do
+		set -- $(ip $args 2>/dev/null)
+		while (( $# >= 2 )); do
+			if [[ $1 = src ]]; then
+				print -r -- "$2"
+				return 0
+			fi
+			shift
+		done
+	done
+	print -ru2 -- "no network connection"
+	return 1
+}
+
+# hostname -i: active address; -I: every address except loopback and
+# link-local. Anything else goes to the system command.
+function hostname {
+	typeset n name family addr rest all=
+	case $#:$1 in
+	1:-i) myip ;;
+	1:-I)
+		all=$(ip -o addr 2>/dev/null | while read -r n name family addr rest; do
+			case $family:$addr in
+			inet:127.*|inet6:::1/*|inet6:fe80:*) ;;
+			inet:*|inet6:*) print -nr -- "${addr%%/*} " ;;
+			esac
+		done)
+		if [[ -z $all ]]; then
+			print -ru2 -- "no network connection"
+			return 1
+		fi
+		print -r -- "${all% }"
+		;;
+	*) command hostname "$@" ;;
+	esac
+}
+
+# 6104985 -> "6.1 MB". Works on digits because mksh arithmetic is 32-bit.
+function _px_size {
+	typeset n=$1 cut=0 unit=B
+	case ${#n} in
+	[1-3]) print -nr -- "$n.0 B"; return ;;
+	[4-6]) cut=3 unit=KB ;;
+	[7-9]) cut=6 unit=MB ;;
+	1[0-2]) cut=9 unit=GB ;;
+	*) cut=12 unit=TB ;;
+	esac
+	print -nr -- "${n:0:${#n}-cut}.${n:${#n}-cut:1} $unit"
+}
+
+# 20 -> 255.255.240.0
+function _px_netmask {
+	typeset bits=$1 octet i mask=
+	for i in 1 2 3 4; do
+		octet=$(( bits >= 8 ? 255 : bits <= 0 ? 0 : 256 - (1 << (8 - bits)) ))
+		mask=$mask${mask:+.}$octet
+		bits=$(( bits - 8 ))
+	done
+	print -nr -- "$mask"
+}
+
+# Turns `ip -s addr` on stdin into the Linux ifconfig layout. $1=1 includes
+# interfaces that are down. Runs in a subshell, so `set -f` stays local.
+function _px_ifconfig {
+	typeset all=$1 line name flags mtu qlen link= show=0 first=1 value names f addr prefix extra
+	set -f
+	while read -r line; do
+		set -- $line
+		case $1 in
+		[0-9]*:)
+			[[ -n $link ]] && print -r -- "$link"
+			link= name=${2%:} flags=,${3//[<>]/}, mtu= qlen=
+			name=${name%%@*}
+			while (( $# )); do
+				case $1 in
+				mtu) mtu=$2 ;;
+				qlen) qlen=$2 ;;
+				esac
+				shift
+			done
+			show=1
+			(( all )) || [[ $flags = *,UP,* ]] || { show=0; continue; }
+			# `ip` reports a missing RUNNING flag as NO-CARRIER.
+			[[ $flags = *,UP,* && $flags != *,NO-CARRIER,* ]] && flags=${flags}RUNNING,
+			value=0 names=
+			for f in UP:1 BROADCAST:2 LOOPBACK:8 POINTOPOINT:16 RUNNING:64 NOARP:128 \
+				PROMISC:256 ALLMULTI:512 SLAVE:2048 MASTER:1024 MULTICAST:4096; do
+				[[ $flags = *,"${f%:*}",* ]] || continue
+				value=$(( value + ${f#*:} )) names=$names${names:+,}${f%:*}
+			done
+			(( first )) || print -r -- ""
+			first=0
+			print -r -- "$name: flags=$value<$names>  mtu $mtu"
+			;;
+		link/*)
+			(( show )) || continue
+			case $1 in
+			link/ether) link="        ether $2  txqueuelen ${qlen:-0}  (Ethernet)" ;;
+			link/loopback) link="        loop  txqueuelen ${qlen:-0}  (Local Loopback)" ;;
+			*) link="        unspec  txqueuelen ${qlen:-0}" ;;
+			esac
+			;;
+		inet)
+			(( show )) || continue
+			addr=${2%/*} prefix=32 extra=
+			[[ $2 = */* ]] && prefix=${2#*/}
+			while (( $# )); do
+				case $1 in
+				brd) extra="  broadcast $2" ;;
+				peer) extra="  destination ${2%/*}" prefix=${2#*/} ;;
+				scope) break ;;
+				esac
+				shift
+			done
+			print -r -- "        inet $addr  netmask $(_px_netmask $prefix)$extra"
+			;;
+		inet6)
+			(( show )) || continue
+			addr=${2%/*} prefix=128
+			[[ $2 = */* ]] && prefix=${2#*/}
+			case $line in
+			*" scope link"*) extra="0x20<link>" ;;
+			*" scope host"*) extra="0x10<host>" ;;
+			*" scope site"*) extra="0x40<site>" ;;
+			*) extra="0x0<global>" ;;
+			esac
+			print -r -- "        inet6 $addr  prefixlen $prefix  scopeid $extra"
+			;;
+		RX:)
+			read -r line
+			(( show )) || continue
+			[[ -n $link ]] && print -r -- "$link"
+			link=
+			set -- $line
+			print -r -- "        RX packets $2  bytes $1 ($(_px_size $1))"
+			print -r -- "        RX errors $3  dropped $4  overruns $5"
+			;;
+		TX:)
+			read -r line
+			(( show )) || continue
+			set -- $line
+			print -r -- "        TX packets $2  bytes $1 ($(_px_size $1))"
+			print -r -- "        TX errors $3  dropped $4  carrier $5  collisions $6"
+			;;
+		esac
+	done
+	[[ -n $link ]] && print -r -- "$link"
+}
+
+# ifconfig [NAME | -a]: shows interfaces like on Linux (read-only).
+function ifconfig {
+	typeset all=0 out
+	if (( $# > 1 )) || [[ $1 = -* && $1 != -a ]]; then
+		print -ru2 -- "usage: ifconfig [-a | INTERFACE]  (changing interfaces needs root)"
+		return 1
+	fi
+	if [[ -n $1 && $1 != -a ]]; then
+		out=$(ip -s addr show dev "$1" 2>/dev/null | _px_ifconfig 1)
+		if [[ -z $out ]]; then
+			print -ru2 -- "$1: error fetching interface information: Device not found"
+			return 1
+		fi
+	else
+		[[ $1 = -a ]] && all=1
+		out=$(ip -s addr 2>/dev/null | _px_ifconfig $all)
+		if [[ -z $out ]]; then
+			print -ru2 -- "ifconfig: no interfaces visible"
+			return 1
+		fi
+	fi
+	print -r -- "$out"
+}
+
 function pxhelp {
 	typeset b=$_px_e'[1m' g=$_px_e'[90m' r=$_px_e'[0m'
 	print -r -- "${b}Shortcuts$r"
@@ -161,6 +341,10 @@ function pxhelp {
 	print -r -- "  scp SRC user@host:DST  copy files over SSH"
 	print -r -- "  ssh-keygen -t ed25519  create a key pair"
 	print -r -- "  afr install PKG       install packages (afr help)"
+	print -r -- "${b}Network$r"
+	print -r -- "  myip, hostname -i    address in use"
+	print -r -- "  hostname -I          all addresses"
+	print -r -- "  ifconfig [NAME]      interfaces, addresses and traffic"
 	print -r -- "${b}Customize$r ${g}(edit ~/.mkshrc, then open a new session)$r"
 	print -r -- "  PX_PROMPT=minimal    one-line prompt"
 	print -r -- "  PX_NO_BANNER=1       hide the welcome banner"
