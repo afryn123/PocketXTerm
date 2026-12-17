@@ -1,0 +1,4 @@
+# Read by Unix shells: CRLF breaks them, whatever core.autocrlf says.
+*.sh text eol=lf
+gradlew text eol=lf
+src-tauri/gen/android/local-shell/src/main/assets/mkshrc text eol=lf

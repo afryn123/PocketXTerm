@@ -81,4 +81,10 @@ val afrClient = tasks.register("afrClient") {
         workspace.resolve("target/aarch64-linux-android/release/afr").copyTo(folder.resolve("libafr.so"), overwrite = true)
     }
 }
-tasks.named("preBuild") { dependsOn(nativePty, afrClient) }
+// mksh cannot read a profile with CRLF line endings (see .gitattributes).
+val shellProfile = tasks.register("shellProfile") {
+    val profile = file("src/main/assets/mkshrc")
+    inputs.file(profile)
+    doLast { check('\r' !in profile.readText()) { "$profile has CRLF line endings; the local shell needs LF" } }
+}
+tasks.named("preBuild") { dependsOn(nativePty, afrClient, shellProfile) }
