@@ -1,4 +1,5 @@
 //! Uploads are independent SSH connections. No file bytes or saved secrets enter JS.
+use crate::sync::LockExt;
 use crate::{
     error::{AppError, AppResult},
     ssh::{
@@ -63,13 +64,10 @@ impl Job {
         self.update(|s| s.message = Some(value.into()));
     }
     fn update(&self, f: impl FnOnce(&mut TransferSummary)) {
-        f(&mut self.summary.lock().unwrap_or_else(|p| p.into_inner()));
+        f(&mut self.summary.locked());
     }
     fn snapshot(&self) -> TransferSummary {
-        self.summary
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.summary.locked().clone()
     }
     async fn persist(&self) -> AppResult<()> {
         let value = self.snapshot();
@@ -93,18 +91,13 @@ fn jobs() -> &'static Mutex<HashMap<String, Arc<Job>>> {
     JOBS.get_or_init(Mutex::default)
 }
 pub fn summaries() -> Vec<TransferSummary> {
-    jobs()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
-        .map(|j| j.snapshot())
-        .collect()
+    jobs().locked().values().map(|j| j.snapshot()).collect()
 }
 pub fn active_count() -> usize {
     summaries().iter().filter(|s| s.active()).count()
 }
 pub fn cancel(id: &str) {
-    if let Some(job) = jobs().lock().unwrap_or_else(|p| p.into_inner()).get(id) {
+    if let Some(job) = jobs().locked().get(id) {
         if job.snapshot().active() {
             job.update(|s| s.state = "cancelling".into());
             job.cancel.cancel();
@@ -330,7 +323,7 @@ async fn restore(store: Arc<SavedStore>) -> AppResult<()> {
         let loaded = tokio::task::spawn_blocking(move || copy.load_transfers::<TransferSummary>()).await.map_err(|_| AppError::Storage)??;
         let mut restored = Vec::new();
         {
-            let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = jobs().locked();
             for mut summary in loaded {
                 if summary.active() { summary.state = "interrupted".into(); summary.message = Some("The previous process stopped. Completed files were kept; check any pending temporary file.".into()); }
                 summary.finalized = true;
@@ -357,7 +350,7 @@ pub fn transfer_cancel(id: String) {
 #[tauri::command]
 pub async fn transfer_forget(id: String) -> AppResult<()> {
     let job = {
-        let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = jobs().locked();
         let job = map.get(&id).ok_or(AppError::SessionNotFound)?;
         let snapshot = job.snapshot();
         if snapshot.active() || !snapshot.finalized || snapshot.partial.is_some() {
@@ -381,7 +374,7 @@ pub async fn transfer_cleanup(
 ) -> AppResult<()> {
     let _submission = SUBMISSIONS.lock().await;
     let job = {
-        let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = jobs().locked();
         if map.values().filter(|j| j.snapshot().active()).count() >= 8 {
             return Err(AppError::InvalidInput("transfer queue is full".into()));
         }
@@ -493,7 +486,7 @@ pub async fn transfer_start(
     });
     job.persist().await?;
     {
-        let mut map = jobs().lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = jobs().locked();
         if map.values().filter(|j| j.snapshot().active()).count() >= 8 {
             return Err(AppError::InvalidInput("transfer queue is full".into()));
         }

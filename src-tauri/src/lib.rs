@@ -7,6 +7,7 @@ mod sessions;
 mod ssh;
 mod state;
 mod storage;
+mod sync;
 mod transfers;
 mod transport;
 

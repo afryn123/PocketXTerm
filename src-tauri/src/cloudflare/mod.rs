@@ -1,5 +1,6 @@
 mod auth;
 mod ws;
+use crate::sync::LockExt;
 use crate::{
     error::{AppError, AppResult},
     storage::SavedStore,
@@ -66,7 +67,7 @@ impl Entry {
         }
     }
     fn state(&self) -> std::sync::MutexGuard<'_, AuthState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.locked()
     }
     fn notify(&self) {
         self.changed
@@ -76,14 +77,11 @@ impl Entry {
         self.state()
             .token
             .as_ref()
-            .filter(|t| t.expires > auth::now() + 30)
+            .filter(|t| t.is_fresh())
             .cloned()
     }
     fn connection_cancel(&self) -> CancellationToken {
-        self.connections
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .child_token()
+        self.connections.locked().child_token()
     }
 }
 fn entries() -> &'static Mutex<HashMap<String, Arc<Entry>>> {
@@ -91,7 +89,7 @@ fn entries() -> &'static Mutex<HashMap<String, Arc<Entry>>> {
 }
 fn entry(host: &str) -> AppResult<Arc<Entry>> {
     let host = validate_hostname(host)?;
-    let mut map = entries().lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = entries().locked();
     if let Some(value) = map.get(&host) {
         value.touched.store(auth::now(), Ordering::Relaxed);
         return Ok(value.clone());
@@ -124,10 +122,7 @@ fn store() -> AppResult<Arc<SavedStore>> {
 
 fn scope_gate(info: &AppInfo) -> AppResult<Arc<AsyncMutex<()>>> {
     let key = format!("{}\0{}", info.auth_domain, info.audience);
-    let mut gates = AUTH_SCOPES
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut gates = AUTH_SCOPES.get_or_init(Mutex::default).locked();
     if let Some(gate) = gates.get(&key) {
         return Ok(gate.clone());
     }
@@ -149,42 +144,25 @@ fn scope_gate(info: &AppInfo) -> AppResult<Arc<AsyncMutex<()>>> {
     Ok(gate)
 }
 fn scope_token(info: &AppInfo) -> Option<Arc<TokenRecord>> {
-    entries()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .values()
-        .find_map(|entry| {
-            let state = entry.state();
-            state
-                .token
-                .as_ref()
-                .filter(|t| {
-                    !state.required
-                        && t.expires > auth::now() + 30
-                        && t.info.auth_domain == info.auth_domain
-                        && t.info.audience == info.audience
-                })
-                .cloned()
-        })
+    entries().locked().values().find_map(|entry| {
+        let state = entry.state();
+        state
+            .token
+            .as_ref()
+            .filter(|t| !state.required && t.is_fresh() && t.info.same_scope(info))
+            .cloned()
+    })
 }
 fn publish_scope(token: &TokenRecord) {
-    for entry in entries().lock().unwrap_or_else(|p| p.into_inner()).values() {
+    for entry in entries().locked().values() {
         let mut state = entry.state();
         if let Some(info) = state
             .info
             .as_ref()
-            .filter(|info| {
-                state.required
-                    && info.auth_domain == token.info.auth_domain
-                    && info.audience == token.info.audience
-            })
+            .filter(|info| state.required && info.same_scope(&token.info))
             .cloned()
         {
-            state.token = Some(Arc::new(TokenRecord {
-                info,
-                jwt: token.jwt.clone(),
-                expires: token.expires,
-            }));
+            state.token = Some(Arc::new(token.for_app(info)));
             state.required = false;
             state.error = None;
             entry.notify();
@@ -204,7 +182,7 @@ async fn load(entry: &Arc<Entry>) -> AppResult<()> {
                     .await
                     .map_err(|_| AppError::Storage)??;
             if let Some(record) = record {
-                if record.info.host != entry.host || record.expires <= auth::now() + 30 {
+                if record.info.host != entry.host || !record.is_fresh() {
                     delete_saved(&entry.host).await?;
                 } else {
                     // A valid vault ciphertext still needs JWT signature/expiry validation.
@@ -231,13 +209,13 @@ async fn reject_token(host: &str, rejected: Option<Arc<TokenRecord>>) -> AppResu
         return delete_saved(host).await;
     };
     let mut hosts = vec![host.to_owned()];
-    for entry in entries().lock().unwrap_or_else(|p| p.into_inner()).values() {
+    for entry in entries().locked().values() {
         let mut state = entry.state();
-        if state.token.as_ref().is_some_and(|t| {
-            t.jwt == rejected.jwt
-                && t.info.auth_domain == rejected.info.auth_domain
-                && t.info.audience == rejected.info.audience
-        }) {
+        if state
+            .token
+            .as_ref()
+            .is_some_and(|t| t.jwt == rejected.jwt && t.info.same_scope(&rejected.info))
+        {
             state.token = None;
             hosts.push(entry.host.clone());
             entry.notify();
@@ -279,11 +257,7 @@ async fn wait_for_login(entry: &Arc<Entry>) -> AppResult<Arc<TokenRecord>> {
             {
                 let state = entry.state();
                 if !state.required {
-                    if let Some(token) = state
-                        .token
-                        .as_ref()
-                        .filter(|t| t.expires > auth::now() + 30)
-                    {
+                    if let Some(token) = state.token.as_ref().filter(|t| t.is_fresh()) {
                         return Ok(token.clone());
                     }
                 }
@@ -368,16 +342,11 @@ pub struct AuthStatus {
 #[tauri::command]
 pub fn cloudflare_status() -> Vec<AuthStatus> {
     entries()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .locked()
         .values()
         .map(|entry| {
             let mut state = entry.state();
-            if state
-                .token
-                .as_ref()
-                .is_some_and(|t| t.expires <= auth::now() + 30)
-            {
+            if state.token.as_ref().is_some_and(|t| !t.is_fresh()) {
                 state.token = None;
             }
             AuthStatus {
@@ -421,7 +390,7 @@ pub async fn cloudflare_login(host: String, remember: bool) -> AppResult<()> {
     }
     let epoch = entry.epoch.load(Ordering::Acquire);
     let cancel = CancellationToken::new();
-    *entry.login_cancel.lock().unwrap_or_else(|p| p.into_inner()) = cancel.clone();
+    *entry.login_cancel.locked() = cancel.clone();
     {
         let mut state = entry.state();
         state.required = true;
@@ -435,11 +404,7 @@ pub async fn cloudflare_login(host: String, remember: bool) -> AppResult<()> {
         let scope = scope_gate(&info)?;
         let _scope_guard = scope.lock_owned().await;
         let token = if let Some(shared) = scope_token(&info) {
-            Arc::new(TokenRecord {
-                info: info.clone(),
-                jwt: shared.jwt.clone(),
-                expires: shared.expires,
-            })
+            Arc::new(shared.for_app(info.clone()))
         } else {
             let exchange = auth::Exchange::new(&info)?;
             crate::background::work_started()?;
@@ -468,7 +433,7 @@ pub async fn cloudflare_login(host: String, remember: bool) -> AppResult<()> {
         .map_err(|_| AppError::Storage)??;
         {
             // Linearize completion against cancel/forget before sharing this login.
-            let _commit = AUTH_COMMIT.lock().unwrap_or_else(|p| p.into_inner());
+            let _commit = AUTH_COMMIT.locked();
             if entry.epoch.load(Ordering::Acquire) != epoch {
                 return Err(AppError::Cancelled);
             }
@@ -508,16 +473,10 @@ async fn notify_signed_in() {
 }
 
 fn stop_login(entry: &Arc<Entry>, forget: bool) {
-    let _commit = AUTH_COMMIT.lock().unwrap_or_else(|p| p.into_inner());
+    let _commit = AUTH_COMMIT.locked();
     {
         let mut state = entry.state();
-        if !forget
-            && !state.required
-            && state
-                .token
-                .as_ref()
-                .is_some_and(|t| t.expires > auth::now() + 30)
-        {
+        if !forget && !state.required && state.token.as_ref().is_some_and(|t| t.is_fresh()) {
             return;
         }
         entry.epoch.fetch_add(1, Ordering::AcqRel);
@@ -532,11 +491,7 @@ fn stop_login(entry: &Arc<Entry>, forget: bool) {
             Some("Cloudflare login cancelled".into())
         };
     }
-    entry
-        .login_cancel
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .cancel();
+    entry.login_cancel.locked().cancel();
     entry.notify();
 }
 #[tauri::command]
@@ -550,7 +505,7 @@ pub async fn cloudflare_forget(host: String) -> AppResult<()> {
     let entry = entry(&host)?;
     stop_login(&entry, true);
     {
-        let mut connections = entry.connections.lock().unwrap_or_else(|p| p.into_inner());
+        let mut connections = entry.connections.locked();
         connections.cancel();
         *connections = CancellationToken::new();
     }
@@ -569,8 +524,7 @@ pub async fn cloudflare_forget(host: String) -> AppResult<()> {
 #[cfg(target_os = "android")]
 pub fn active_logins() -> usize {
     entries()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .locked()
         .values()
         .filter(|e| e.state().busy)
         .count()
@@ -586,12 +540,7 @@ pub async fn notify_login_required() {
 }
 
 pub fn cancel_all() {
-    let hosts: Vec<_> = entries()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .keys()
-        .cloned()
-        .collect();
+    let hosts: Vec<_> = entries().locked().keys().cloned().collect();
     for host in hosts {
         let _ = cloudflare_cancel_login(host);
     }

@@ -1,6 +1,7 @@
 //! Central registry of live SSH sessions. Each session is owned by one task;
 //! the manager only keeps the handles needed to talk to that task.
 
+use crate::sync::LockExt;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +61,7 @@ struct SessionIo {
 
 impl SessionIo {
     fn output(&self, bytes: Vec<u8>) {
-        let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ui = self.ui.locked();
         ui.history.extend(bytes.iter().copied());
         let extra = ui.history.len().saturating_sub(HISTORY_BYTES);
         ui.history.drain(..extra);
@@ -71,7 +72,7 @@ impl SessionIo {
     }
 
     fn event(&self, event: SessionEvent) {
-        let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ui = self.ui.locked();
         // A cancelled SSH handshake can finish its callback after its owner
         // has closed. Never let that callback reopen a finished UI session.
         if matches!(
@@ -104,12 +105,12 @@ impl SessionIo {
     }
 
     fn detach(&self) {
-        self.ui.lock().unwrap_or_else(|p| p.into_inner()).attached = None;
+        self.ui.locked().attached = None;
         self.flow.reset();
     }
 
     fn attach(&self, events: EventSink, output: OutputSink) {
-        let mut ui = self.ui.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ui = self.ui.locked();
         self.flow.reset();
         events.send(ui.state.clone());
         if let Some(prompt) = &ui.prompt {
@@ -151,20 +152,14 @@ impl Drop for SessionCleanup {
 impl SessionManager {
     pub fn summaries(&self) -> Vec<SessionSummary> {
         self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .locked()
             .values()
             .map(|s| s.summary.clone())
             .collect()
     }
 
     pub fn detach_all(&self) {
-        for session in self
-            .sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-        {
+        for session in self.sessions.locked().values() {
             session.io.detach();
         }
     }
@@ -185,22 +180,16 @@ impl SessionManager {
         }
     }
     fn with<T>(&self, id: &str, f: impl FnOnce(&SessionHandle) -> T) -> AppResult<T> {
-        let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let sessions = self.sessions.locked();
         sessions.get(id).map(f).ok_or(AppError::SessionNotFound)
     }
 
     fn remove(&self, id: &str) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
+        self.sessions.locked().remove(id);
     }
 
     pub fn count(&self) -> usize {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len()
+        self.sessions.locked().len()
     }
 
     /// Registers a session and spawns its task. Returns the session id at
@@ -230,7 +219,7 @@ impl SessionManager {
                 prompt: None,
             }),
         });
-        let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sessions = self.sessions.locked();
         if sessions.len() >= MAX_SESSIONS {
             return Err(AppError::InvalidInput(
                 "close a session before opening another (maximum 8)".into(),

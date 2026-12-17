@@ -102,6 +102,13 @@ pub struct AppInfo {
     pub auth_domain: String,
     pub audience: String,
 }
+impl AppInfo {
+    /// Same Access application (team domain and audience); a token for one
+    /// host may be reused for another host of the same application.
+    pub fn same_scope(&self, other: &AppInfo) -> bool {
+        self.auth_domain == other.auth_domain && self.audience == other.audience
+    }
+}
 #[derive(Deserialize, Clone)]
 struct Metadata {
     auth_domain: String,
@@ -222,6 +229,22 @@ pub struct TokenRecord {
     pub jwt: String,
     pub expires: u64,
 }
+/// Seconds before expiry at which a token is no longer used, so it cannot
+/// expire in the middle of a handshake.
+pub const EXPIRY_MARGIN: u64 = 30;
+impl TokenRecord {
+    pub fn is_fresh(&self) -> bool {
+        self.expires > now() + EXPIRY_MARGIN
+    }
+    /// The same token, recorded for another host of the same application.
+    pub fn for_app(&self, info: AppInfo) -> TokenRecord {
+        TokenRecord {
+            info,
+            jwt: self.jwt.clone(),
+            expires: self.expires,
+        }
+    }
+}
 impl Drop for TokenRecord {
     fn drop(&mut self) {
         self.jwt.zeroize();
@@ -257,7 +280,7 @@ fn verify_token_with_keys(info: &AppInfo, token: String, keys: &JwkSet) -> AppRe
     let claims = decode::<Claims>(&token, &signing_key(&token, keys)?, &validation)
         .map_err(|_| invalid())?
         .claims;
-    if claims.exp <= now() + 30 || claims.iat > now() + 300 {
+    if claims.exp <= now() + EXPIRY_MARGIN || claims.iat > now() + 300 {
         return Err(invalid());
     }
     Ok(TokenRecord {

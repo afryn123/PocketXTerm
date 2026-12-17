@@ -1,5 +1,6 @@
 //! russh client handler, connection and authentication.
 
+use crate::sync::LockExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -136,7 +137,7 @@ pub struct HostKeyPrompt {
 impl HostKeyPrompt {
     fn arm(&self) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
-        let mut responder = self.responder.lock().unwrap_or_else(|p| p.into_inner());
+        let mut responder = self.responder.locked();
         if self.cancelled.load(Ordering::Acquire) {
             let _ = tx.send(false);
         } else {
@@ -157,11 +158,7 @@ impl HostKeyPrompt {
 
     /// Returns false when no prompt is pending.
     pub fn respond(&self, accept: bool) -> bool {
-        let tx = self
-            .responder
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let tx = self.responder.locked().take();
         match tx {
             Some(tx) => tx.send(accept).is_ok(),
             None => false,
