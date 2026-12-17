@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use afr_format::{self as format, Index};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const DEFAULT_REPO: &str = "https://pxterm-pkgs.afriyan.my.id/stable/";
 const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -23,8 +24,9 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Downloads `url`, refusing bodies larger than `max` bytes.
-type Fetch = dyn Fn(&str, u64) -> Result<Vec<u8>>;
+/// Streams `url` into `out`, refusing bodies larger than `max` bytes.
+/// Returns the number of bytes written.
+type Fetch = dyn Fn(&str, u64, &mut dyn Write) -> Result<u64>;
 
 struct Ctx {
     root: PathBuf,
@@ -79,27 +81,55 @@ fn repo_url() -> Result<String> {
     }
 }
 
-fn http_fetch(url: &str, max: u64) -> Result<Vec<u8>> {
+/// One HTTP agent per run, so downloads reuse the TLS connection.
+fn http_fetcher() -> Box<Fetch> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(60))
         .user_agent(concat!("afr/", env!("CARGO_PKG_VERSION")))
         .build();
-    let response = agent.get(url).call().map_err(|e| match e {
-        ureq::Error::Status(404, _) => format!("not found: {url}"),
-        ureq::Error::Status(code, _) => format!("{url}: HTTP {code}"),
-        ureq::Error::Transport(t) => format!("cannot reach {url}: {t}"),
-    })?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("download of {url} failed: {e}"))?;
-    if bytes.len() as u64 > max {
-        return Err(format!("{url} is larger than expected"));
+    Box::new(move |url, max, out| {
+        let response = agent.get(url).call().map_err(|e| match e {
+            ureq::Error::Status(404, _) => format!("not found: {url}"),
+            ureq::Error::Status(code, _) => format!("{url}: HTTP {code}"),
+            ureq::Error::Transport(t) => format!("cannot reach {url}: {t}"),
+        })?;
+        let written = io::copy(&mut response.into_reader().take(max + 1), out)
+            .map_err(|e| format!("download of {url} failed: {e}"))?;
+        if written > max {
+            return Err(format!("{url} is larger than expected"));
+        }
+        Ok(written)
+    })
+}
+
+/// Writer that hashes and counts what passes through it.
+struct Hashing<W> {
+    inner: W,
+    hasher: Sha256,
+    len: u64,
+}
+impl<W: Write> Write for Hashing<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
     }
-    Ok(bytes)
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Removes a temporary file (and its directory, once empty) on every exit path.
+struct TempFile(PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 impl Ctx {
@@ -140,6 +170,24 @@ impl Ctx {
             .collect()
     }
 
+    /// Small downloads (index and signature) into memory.
+    fn fetch_bytes(&self, file: &str, max: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        (self.fetch)(&format!("{}{file}", self.repo), max as u64, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// When the stored index was signed, even if it has expired since.
+    /// Used only to refuse rollbacks.
+    fn trusted_generated(&self) -> Option<u64> {
+        let state = self.state();
+        let bytes = fs::read(state.join("index.json")).ok()?;
+        let sig = fs::read(state.join("index.json.sig")).ok()?;
+        format::verify_signature(&bytes, &sig, &self.keys)
+            .ok()
+            .map(|index| index.generated)
+    }
+
     /// The cached index, re-verified on every use.
     fn index(&self) -> Result<Index> {
         let state = self.state();
@@ -167,36 +215,74 @@ impl Ctx {
     }
 }
 
-/// Serializes concurrent `afr` runs (two terminals at once).
-struct Lock(PathBuf);
+/// Serializes concurrent `afr` runs (two terminals at once). An advisory
+/// lock, so the kernel releases it if afr is killed; the file itself is
+/// removed on exit and a left-over one is simply reused.
+struct Lock {
+    path: PathBuf,
+    _file: fs::File,
+}
 impl Lock {
     fn take(ctx: &Ctx) -> Result<Self> {
         let path = ctx.state().join("lock");
         fs::create_dir_all(ctx.state()).map_err(err)?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => Ok(Self(path)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
-                "another afr is running (if not, delete {})",
-                path.display()
-            )),
-            Err(e) => Err(err(e)),
+        for _ in 0..3 {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(err)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err("another afr is running; try again when it finishes".into())
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(err(e)),
+            }
+            // A finishing afr may have removed the file between our open and
+            // lock; then we hold a lock nobody else can see. Start over.
+            if still_named(&file, &path) {
+                return Ok(Self { path, _file: file });
+            }
         }
+        Err("another afr is running; try again when it finishes".into())
     }
 }
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Removed while still locked; the lock is released when `_file` closes.
+        let _ = fs::remove_file(&self.path);
     }
 }
 
+#[cfg(unix)]
+fn still_named(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+#[cfg(not(unix))]
+fn still_named(_: &fs::File, path: &Path) -> bool {
+    path.exists()
+}
+
+/// Replaces `path` so that a crash leaves either the old or the new content.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(err)?;
-    fs::rename(&tmp, path).map_err(err)
+    let mut file = fs::File::create(&tmp).map_err(err)?;
+    file.write_all(bytes).map_err(err)?;
+    file.sync_all().map_err(err)?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(err)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        // Make the rename itself durable.
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
 }
 
 fn human(bytes: u64) -> String {
@@ -211,18 +297,13 @@ fn human(bytes: u64) -> String {
 
 fn update(ctx: &Ctx) -> Result<()> {
     let _lock = Lock::take(ctx)?;
-    let index = (ctx.fetch)(
-        &format!("{}index.json", ctx.repo),
-        format::MAX_INDEX_BYTES as u64,
-    )?;
-    let sig = (ctx.fetch)(
-        &format!("{}index.json.sig", ctx.repo),
-        format::MAX_SIG_BYTES as u64,
-    )?;
+    let index = ctx.fetch_bytes("index.json", format::MAX_INDEX_BYTES)?;
+    let sig = ctx.fetch_bytes("index.json.sig", format::MAX_SIG_BYTES)?;
     let parsed = format::verify_index(&index, &sig, &ctx.keys, ctx.now).map_err(err)?;
-    // Never accept an older list than the one already trusted (rollback).
-    if let Ok(current) = ctx.index() {
-        if parsed.generated < current.generated {
+    // Never accept an older list than the one already trusted (rollback),
+    // even after the stored one has expired.
+    if let Some(current) = ctx.trusted_generated() {
+        if parsed.generated < current {
             return Err("the server returned an older package list than the one on this device; try again later".into());
         }
     }
@@ -254,12 +335,12 @@ struct Staged {
 }
 
 /// Unpacks a verified archive into `staging`, re-checking every entry.
-fn unpack(bytes: &[u8], staging: &Path) -> Result<Staged> {
+fn unpack(archive: impl Read, staging: &Path) -> Result<Staged> {
     if staging.exists() {
         fs::remove_dir_all(staging).map_err(err)?;
     }
     fs::create_dir_all(staging).map_err(err)?;
-    let decoder = zstd::stream::read::Decoder::new(bytes).map_err(err)?;
+    let decoder = zstd::stream::read::Decoder::new(archive).map_err(err)?;
     let mut archive = tar::Archive::new(decoder);
     let mut staged = Staged {
         files: Vec::new(),
@@ -326,15 +407,29 @@ fn install_one(
     let package = &index.packages[name];
     print!("  {name} {} ... ", package.version);
     io::stdout().flush().ok();
-    let bytes = (ctx.fetch)(
+    // Stream to disk while hashing: memory use does not grow with the package.
+    let download = ctx.state().join("download");
+    fs::create_dir_all(&download).map_err(err)?;
+    let part = TempFile(download.join(format!("{name}.part")));
+    let mut sink = Hashing {
+        inner: io::BufWriter::new(fs::File::create(&part.0).map_err(err)?),
+        hasher: Sha256::new(),
+        len: 0,
+    };
+    (ctx.fetch)(
         &format!("{}{}", ctx.repo, package.path),
         package.size.min(MAX_PACKAGE_BYTES),
+        &mut sink,
     )?;
-    if bytes.len() as u64 != package.size || format::sha256_hex(&bytes) != package.sha256 {
+    sink.flush().map_err(err)?;
+    let Hashing { inner, hasher, len } = sink;
+    drop(inner);
+    if len != package.size || format::hex(&hasher.finalize()) != package.sha256 {
         return Err(format!("{name}: download does not match the signed package list (corrupted or tampered); nothing was installed"));
     }
     let staging = ctx.state().join("staging").join(name);
-    let staged = unpack(&bytes, &staging)?;
+    let staged = unpack(fs::File::open(&part.0).map_err(err)?, &staging)?;
+    drop(part);
 
     // Refuse to overwrite files that belong to another package.
     let owners: BTreeMap<&str, &str> = installed
@@ -638,7 +733,7 @@ fn main() {
             root: PathBuf::from(format::PREFIX),
             repo,
             keys: trusted_keys(),
-            fetch: Box::new(http_fetch),
+            fetch: http_fetcher(),
             assume_yes,
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)

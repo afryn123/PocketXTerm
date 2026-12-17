@@ -25,9 +25,18 @@ struct Server(Rc<RefCell<BTreeMap<String, Vec<u8>>>>);
 
 impl Server {
     fn publish(&self, generated: u64, packages: &[(&str, &str, &[&str], Vec<u8>)]) {
+        self.publish_valid(generated, 30, packages)
+    }
+
+    fn publish_valid(
+        &self,
+        generated: u64,
+        days: u64,
+        packages: &[(&str, &str, &[&str], Vec<u8>)],
+    ) {
         let mut index = Index::new("stable");
         index.generated = generated;
-        index.valid_until = generated + 30 * 86_400;
+        index.valid_until = generated + days * 86_400;
         let mut files = self.0.borrow_mut();
         for (name, version, depends, bytes) in packages {
             let path = format::archive_path(name, version);
@@ -58,16 +67,14 @@ fn ctx(root: &Path, server: &Server, now: u64) -> Ctx {
         root: root.to_owned(),
         repo: REPO.into(),
         keys: vec![SigningKey::from_bytes(&[9; 32]).verifying_key()],
-        fetch: Box::new(move |url, max| {
-            let bytes = files
-                .borrow()
-                .get(url)
-                .cloned()
-                .ok_or_else(|| format!("not found: {url}"))?;
+        fetch: Box::new(move |url, max, out| {
+            let files = files.borrow();
+            let bytes = files.get(url).ok_or_else(|| format!("not found: {url}"))?;
             if bytes.len() as u64 > max {
                 return Err("too large".into());
             }
-            Ok(bytes)
+            out.write_all(bytes).map_err(|e| e.to_string())?;
+            Ok(bytes.len() as u64)
         }),
         assume_yes: true,
         now,
@@ -212,10 +219,31 @@ fn rejects_rollback_expiry_and_foreign_signatures() {
 
     let later = ctx(dir.path(), &server, NOW + 31 * 86_400);
     assert!(later.index().unwrap_err().contains("expired"));
+    // The stored list has expired, but an older one that is still valid is
+    // a rollback all the same.
+    server.publish_valid(
+        NOW - 1000,
+        365,
+        &[("a", "0-1", &[], archive(&[("bin/a", b"old")]))],
+    );
+    assert!(update(&later).unwrap_err().contains("older package list"));
 
     let mut stranger = ctx(dir.path(), &server, NOW);
     stranger.keys = vec![SigningKey::from_bytes(&[1; 32]).verifying_key()];
     assert!(stranger.index().unwrap_err().contains("untrusted key"));
+}
+
+#[test]
+fn lock_is_exclusive_released_and_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path(), &Server::default(), NOW);
+    let held = Lock::take(&c).unwrap();
+    assert!(Lock::take(&c).err().unwrap().contains("another afr"));
+    drop(held);
+    assert!(!c.state().join("lock").exists());
+    // A file left by a killed afr is not locked: it is reused, not an error.
+    fs::write(c.state().join("lock"), b"").unwrap();
+    drop(Lock::take(&c).unwrap());
 }
 
 #[test]

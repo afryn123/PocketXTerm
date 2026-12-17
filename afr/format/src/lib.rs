@@ -228,8 +228,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// Lowercase hex, as used for `sha256` in the index.
+pub fn hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 // ---------------------------------------------------------------- keys
@@ -291,8 +297,22 @@ pub fn sign_index(index: &Index, key: &SigningKey) -> Result<(Vec<u8>, Vec<u8>)>
 }
 
 /// Verifies `index.json` against `index.json.sig` with one of the trusted
-/// keys, then checks freshness and structure. `now` is Unix seconds.
+/// keys, then checks structure and freshness. `now` is Unix seconds.
 pub fn verify_index(index: &[u8], sig: &[u8], trusted: &[VerifyingKey], now: u64) -> Result<Index> {
+    let parsed = verify_signature(index, sig, trusted)?;
+    if parsed.generated > now + CLOCK_SKEW_SECS {
+        return Err(Error::FromFuture);
+    }
+    if parsed.valid_until <= now {
+        return Err(Error::Expired);
+    }
+    Ok(parsed)
+}
+
+/// Signature and structure only, ignoring freshness. For facts that stay
+/// true after expiry, such as when a previously trusted index was signed.
+/// Never use it to decide what to install.
+pub fn verify_signature(index: &[u8], sig: &[u8], trusted: &[VerifyingKey]) -> Result<Index> {
     if index.len() > MAX_INDEX_BYTES {
         return Err(malformed("index is too large"));
     }
@@ -314,12 +334,6 @@ pub fn verify_index(index: &[u8], sig: &[u8], trusted: &[VerifyingKey], now: u64
     // Only signed bytes are parsed from here on.
     let parsed: Index = serde_json::from_slice(index).map_err(|e| malformed(e.to_string()))?;
     parsed.validate()?;
-    if parsed.generated > now + CLOCK_SKEW_SECS {
-        return Err(Error::FromFuture);
-    }
-    if parsed.valid_until <= now {
-        return Err(Error::Expired);
-    }
     Ok(parsed)
 }
 
