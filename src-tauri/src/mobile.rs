@@ -8,6 +8,54 @@ pub static FILES: std::sync::OnceLock<tauri::plugin::PluginHandle<Wry>> =
 #[cfg(target_os = "android")]
 static LOCAL: std::sync::OnceLock<tauri::plugin::PluginHandle<Wry>> = std::sync::OnceLock::new();
 
+#[cfg(target_os = "android")]
+static CLIPBOARD: std::sync::OnceLock<tauri::plugin::PluginHandle<Wry>> =
+    std::sync::OnceLock::new();
+
+pub fn clipboard() -> TauriPlugin<Wry> {
+    Builder::new("terminal-clipboard")
+        .setup(|_, api| {
+            #[cfg(target_os = "android")]
+            {
+                let _ = CLIPBOARD.set(
+                    api.register_android_plugin("com.pocketxterm.app", "TerminalClipboardPlugin")?,
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = api;
+            Ok(())
+        })
+        .build()
+}
+
+#[tauri::command]
+pub async fn terminal_clipboard(
+    text: Option<String>,
+) -> crate::error::AppResult<serde_json::Value> {
+    #[cfg(target_os = "android")]
+    {
+        if text.as_ref().is_some_and(|s| s.len() > 256 * 1024) {
+            return Err(crate::error::AppError::InvalidInput(
+                "Selection too large".into(),
+            ));
+        }
+        let action = if text.is_some() { "copy" } else { "paste" };
+        CLIPBOARD
+            .get()
+            .ok_or(crate::error::AppError::SessionClosed)?
+            .run_mobile_plugin_async(action, serde_json::json!({ "text": text }))
+            .await
+            .map_err(|_| crate::error::AppError::InvalidInput("Clipboard unavailable".into()))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = text;
+        Err(crate::error::AppError::InvalidInput(
+            "Use the system clipboard".into(),
+        ))
+    }
+}
+
 pub fn local() -> TauriPlugin<Wry> {
     Builder::new("local-shell")
         .setup(|_, api| {

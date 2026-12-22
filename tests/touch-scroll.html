@@ -10,6 +10,8 @@
   import { Terminal } from "@xterm/xterm";
   import "@xterm/xterm/css/xterm.css";
   import { installTouchScroll } from "/src/features/terminal/services/touchScroll.ts";
+  import { installTouchSelection } from "/src/features/terminal/services/touchSelection.ts";
+  import "/src/styles/index.css";
   // Chrome's dump-dom virtual clock advances timers without rendering frames.
   // Use deterministic frames for this gesture/buffer-direction regression test.
   window.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 16);
@@ -63,8 +65,75 @@
     input.length = 0;
     await swipe(50, 190);
     assert(input.some(data => data.includes("\x1b[A")), "Finger down in alternate screen must send Up");
+    // Gesture tests use the real xterm buffer and a private, in-memory clipboard.
+    await new Promise(resolve => term.write("\x1b[?1049l\x1b[2J\x1b[Halpha bravo\r\ncharlie 中字\r\nomega", resolve));
+    term.scrollToBottom();
+    await pause(100);
+    let copied = "", pasteValue = "c", reads = 0, pendingRead, modifiersCleared = 0;
+    const selection = installTouchSelection(term, () => true, {
+      write: async text => { copied = text; },
+      read: async () => { reads++; return pendingRead ?? pasteValue; },
+    }, () => { modifiersCleared++; });
+    const box = target.getBoundingClientRect();
+    const cw = box.width / term.cols, ch = box.height / term.rows;
+    const touchCell = (type, col, row) => {
+      const t = new Touch({ target, identifier: 9, clientX: box.left + (col + .5) * cw, clientY: box.top + (row + .5) * ch });
+      return target.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true,
+        touches: type === "touchend" ? [] : [t], changedTouches: [t] }));
+    };
+    const hold = async (col, row) => {
+      touchCell("touchstart", col, row);
+      await pause(490);
+      assert(!touchCell("touchend", col, row), "Long press must consume the synthetic click");
+    };
+    const action = label => Array.from(document.querySelectorAll(".terminal-selection-menu button")).find(b => b.textContent === label).click();
+    input.length = 0;
+    await hold(7, 0);
+    assert(term.getSelection() === "bravo", "Wrong word: " + term.getSelection());
+    const drag = (end, dx, dy) => {
+      const el = document.querySelector(".terminal-selection-handle." + end);
+      assert(!el.hidden, "Missing " + end + " handle");
+      // Synthetic pointer IDs are not registered by Chromium for capture.
+      el.setPointerCapture = () => {};
+      const emit = (type, x, y) => el.dispatchEvent(new PointerEvent(type,
+        { pointerId: 5, clientX: x, clientY: y, pointerType: "touch", cancelable: true }));
+      emit("pointerdown", 60, 35);
+      emit("pointermove", 60 + dx * cw, 35 + dy * ch);
+      emit("pointerup", 60 + dx * cw, 35 + dy * ch);
+    };
+    drag("start", -6, 0);
+    drag("end", -4, 1);
+    assert(term.getSelection().replaceAll("\r", "") === "alpha bravo\ncharlie", "Wrong drag selection: " + JSON.stringify(term.getSelection()));
+    action("Copy"); await pause(10);
+    assert(copied.replaceAll("\r", "") === "alpha bravo\ncharlie" && !term.hasSelection(), "Copy failed");
+    assert(reads === 0 && input.length === 0, "Selection/copy must not read clipboard or send input");
+    await hold(9, 1);
+    assert(term.getSelection() === "中字", "Wide glyph selection failed: " + term.getSelection());
+    action("Select all");
+    assert(term.getSelection().includes("omega") && term.getSelection().includes("alpha"), "Select all failed");
+    action("Paste"); await pause(10);
+    assert(input.join("") === pasteValue && modifiersCleared === 1, "Paste failed: " + JSON.stringify(input));
+    input.length = 0;
+    await hold(1, 2);
+    pasteValue = "first\nsecond";
+    window.confirm = () => false;
+    action("Paste"); await pause(10);
+    assert(input.length === 0, "Cancelled multiline paste reached the shell");
+    pasteValue = "\x1b[31m";
+    action("Paste"); await pause(10);
+    assert(input.length === 0, "Control characters reached the shell");
+    await swipe(50, 190);
+    assert(!term.hasSelection() && term.buffer.active.viewportY < term.buffer.active.baseY, "Swipe did not resume scrolling");
+    await hold(1, 5);
+    let completeRead;
+    pendingRead = new Promise(resolve => { completeRead = resolve; });
+    action("Paste");
+    selection();
+    completeRead("late paste");
+    await pause(30);
+    assert(input.length === 0 && !document.querySelector(".terminal-selection"), "Disposed tab received paste or retained its controls");
     subscription.dispose();
-    document.getElementById("result").textContent = JSON.stringify({ passed: true, bottom, older, newer, alternateScreen: true });
+    document.getElementById("result").textContent = JSON.stringify({ passed: true, bottom, older, newer, alternateScreen: true, selection: true, clipboard: true });
     document.body.dataset.result = "passed";
   } catch (error) {
     document.getElementById("result").textContent = String(error);

@@ -16,11 +16,11 @@ const server = await createServer({ server: { host: "127.0.0.1", port: 1423, str
 try {
   await server.listen();
   const { code, output } = await new Promise((resolve, reject) => {
-    const child = spawn(browser, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${profile}`, "--dump-dom", "--virtual-time-budget=8000", "http://127.0.0.1:1423/tests/touch-scroll.html"], { windowsHide: true });
+    const child = spawn(browser, ["--headless=new", "--disable-gpu", "--disable-background-networking", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${profile}`, "--dump-dom", "--virtual-time-budget=12000", "http://127.0.0.1:1423/tests/touch-scroll.html"], { windowsHide: true });
     let output = "";
     child.stdout.on("data", chunk => { output += chunk; });
     child.on("error", reject);
-    const timer = setTimeout(() => { child.kill(); reject(new Error("Browser test timed out")); }, 30000);
+    const timer = setTimeout(() => { child.kill(); reject(new Error("Browser test timed out")); }, 90000);
     child.on("close", code => { clearTimeout(timer); resolve({ code, output }); });
   });
   const result = output.match(/<pre id="result">([\s\S]*?)<\/pre>/)?.[1] ?? "No test result";

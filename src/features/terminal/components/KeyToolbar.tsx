@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowLeftToLine, ArrowRight, ArrowRightToLine, ArrowUp, Delete, Keyboard } from "lucide-react";
 import { applyModifiers, ctrlChar, CTRL_SHORTCUTS, NO_MODIFIERS, specialKeySequence, type Modifiers, type SpecialKey } from "../keys";
 import { getTerminal, sendToSession, setModifiers } from "../services/terminalRegistry";
+import { getSession, useSessions } from "@/features/sessions/store";
+import { RepeatKey } from "./RepeatKey";
 
 type Mod = keyof Modifiers;
 
@@ -28,6 +30,11 @@ export function KeyToolbar({ sessionKey, disabled, expanded = false }: { session
     setMods(NO_MODIFIERS);
   };
   const special = (k: SpecialKey) => send(specialKeySequence(k, mods, appCursor()));
+  const arrow = (direction: "left" | "right") => {
+    if (useSessions.getState().activeKey !== sessionKey || getSession(sessionKey)?.state !== "connected") return;
+    special(direction);
+    return getTerminal(sessionKey)?.writeChain;
+  };
   const symbol = (s: string) => send(applyModifiers(s, mods));
   const toggle = (m: Mod) => setMods((cur) => ({ ...cur, [m]: !cur[m] }));
 
@@ -53,9 +60,9 @@ export function KeyToolbar({ sessionKey, disabled, expanded = false }: { session
         <Key label={<ArrowRightToLine size={21} />} title="Tab — shell completion" disabled={disabled} onPress={() => special("tab")} />
         <Key label="CTRL" active={mods.ctrl} disabled={disabled} onPress={() => toggle("ctrl")} />
         <Key label="ALT" active={mods.alt} disabled={disabled} onPress={() => toggle("alt")} />
-        <Key label={<ArrowLeft size={20} />} title="Left" disabled={disabled} onPress={() => special("left")} />
+        <RepeatKey title="Left" disabled={disabled} onPress={() => arrow("left")}><ArrowLeft size={20} /></RepeatKey>
         <Key label={<ArrowDown size={20} />} title="Down" disabled={disabled} onPress={() => special("down")} />
-        <Key label={<ArrowRight size={20} />} title="Right" disabled={disabled} onPress={() => special("right")} />
+        <RepeatKey title="Right" disabled={disabled} onPress={() => arrow("right")}><ArrowRight size={20} /></RepeatKey>
         <Key label="PGDN" title="Page down" disabled={disabled} onPress={() => special("pageDown")} />
         <Key label={<Delete size={22} />} title="Backspace" disabled={disabled} onPress={() => special("backspace")} />
       </div>
