@@ -1,6 +1,9 @@
 import { useEffect, useRef } from "react";
 import { getTerminal } from "../services/terminalRegistry";
 import { installTouchScroll } from "../services/touchScroll";
+import { installTouchSelection } from "../services/touchSelection";
+import { getSession } from "@/features/sessions/store";
+import { NO_MODIFIERS } from "../keys";
 
 /**
  * Attaches a session's xterm instance to the DOM and keeps it fitted to the
@@ -27,7 +30,19 @@ export function TerminalView({ sessionKey, active }: { sessionKey: string; activ
     } else if (entry.term.element.parentElement !== el) {
       el.appendChild(entry.term.element);
     }
-    if (active) return installTouchScroll(entry.term);
+    if (!active) return;
+    const stopSelection = installTouchSelection(
+      entry.term,
+      () => getSession(sessionKey)?.state === "connected",
+      undefined,
+      () => {
+        // Pasting a single letter must not turn into a pending Ctrl/Alt shortcut.
+        entry.modifiers = NO_MODIFIERS;
+        entry.onModifiersConsumed?.();
+      },
+    );
+    const stopScroll = installTouchScroll(entry.term);
+    return () => { stopScroll(); stopSelection(); };
   }, [sessionKey, active]);
 
   useEffect(() => {

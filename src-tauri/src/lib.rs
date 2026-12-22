@@ -29,6 +29,7 @@ pub fn run() {
         .plugin(background::init())
         .plugin(mobile::local())
         .plugin(mobile::files())
+        .plugin(mobile::clipboard())
         .invoke_handler(tauri::generate_handler![
             commands::ssh::ssh_connect,
             commands::ssh::ssh_write,
@@ -52,6 +53,7 @@ pub fn run() {
             mobile::local_call,
             mobile::file_pick,
             mobile::file_release,
+            mobile::terminal_clipboard,
             cloudflare::cloudflare_status,
             cloudflare::cloudflare_login,
             cloudflare::cloudflare_cancel_login,

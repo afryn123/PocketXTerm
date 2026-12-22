@@ -120,6 +120,21 @@ protection boundaries.
 - [Architecture](docs/ARCHITECTURE.md)
 - [Status, tests and known limitations](docs/STATUS.md)
 
+## Selecting terminal text on Android
+
+Tap **←** or **→** for one step. Hold either arrow to repeat after 360 ms.
+Release or slide off the key to stop.
+
+Press and hold a word in an SSH or local terminal, then drag either blue handle
+to adjust the selection. Drag to the top or bottom of the screen to reach more
+scrollback. Tap **Copy**, **Select all**, or **Paste**. Tap × or swipe the
+terminal to leave selection mode. A long press on a blank cell also opens Paste.
+
+Copy puts plain text on the system clipboard and marks it as sensitive on Android.
+The selection menu reads text only when you tap Paste. It asks before pasting
+line breaks or tabs, blocks other control characters, and limits each operation
+to 256 KiB of UTF-8 text. Select a smaller range for longer output.
+
 ## Local terminal and background uploads
 
 **Local terminal** opens `/system/bin/sh` with a real PTY on Android. Install the
